@@ -1824,6 +1824,10 @@ describe("Fleet Backend API Integration Tests", () => {
                     type: "text",
                     label: "Name",
                     section: "passenger",
+                    rules: [{
+                      when: { field: "project", operator: "eq", value: "Hide name" },
+                      show: false,
+                    }],
                   },
                   {
                     id: "passenger-role",
@@ -1836,6 +1840,18 @@ describe("Fleet Backend API Integration Tests", () => {
               },
             ],
           },
+          {
+            id: "extra-details",
+            title: "Extra Details",
+            visibility: {
+              mode: "show_when",
+              match: "all",
+              conditions: [{ field: "project", operator: "neq", value: "Hide details" }],
+            },
+            fields: [{
+              id: "extra", key: "extra", type: "text", label: "Extra", section: "extra-details",
+            }],
+          },
         ],
       };
       const workflow = {
@@ -1847,6 +1863,7 @@ describe("Fleet Backend API Integration Tests", () => {
             statusCategory: "in_review",
             fieldPermissions: {
               project: { department_requester: "edit" },
+              extra: { department_requester: "edit" },
             },
           },
           {
@@ -1855,6 +1872,7 @@ describe("Fleet Backend API Integration Tests", () => {
             statusCategory: "returned",
             fieldPermissions: {
               project: { department_requester: "edit" },
+              extra: { department_requester: "edit" },
               passengers: { department_requester: "read" },
               "passengers.name": { department_requester: "edit" },
               "passengers.role": { department_requester: "read" },
@@ -1905,6 +1923,7 @@ describe("Fleet Backend API Integration Tests", () => {
         .send({
           data: {
             project: "Original project",
+            extra: "Saved detail",
             passengers: [{ name: "Ana", role: "Driver" }],
           },
         });
@@ -1928,6 +1947,7 @@ describe("Fleet Backend API Integration Tests", () => {
       expect(returnedDetail.status).toBe(200);
       expect(returnedDetail.body.fieldAccess).toEqual({
         project: "edit",
+        extra: "edit",
         passengers: "read",
         "passengers.name": "edit",
         "passengers.role": "read",
@@ -1948,6 +1968,51 @@ describe("Fleet Backend API Integration Tests", () => {
         });
       expect(ownerEdit.status).toBe(200);
 
+      const hideSavedAnswer = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { project: "Hide name" } });
+      expect(hideSavedAnswer.status).toBe(200);
+
+      const editHiddenAnswer = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { passengers: [{ name: "Changed while hidden" }] } });
+      expect(editHiddenAnswer.status).toBe(422);
+      expect(editHiddenAnswer.body.details).toContain(
+        'Hidden field "passengers[0].name" cannot be submitted.',
+      );
+
+      const showSavedAnswer = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { project: "Corrected project" } });
+      expect(showSavedAnswer.status).toBe(200);
+
+      const hideSavedSection = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { project: "Hide details" } });
+      expect(hideSavedSection.status).toBe(200);
+      const editHiddenSection = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { extra: "Changed while hidden" } });
+      expect(editHiddenSection.status).toBe(422);
+      expect(editHiddenSection.body.details).toContain(
+        'Hidden field "extra" cannot be submitted.',
+      );
+      const clearHiddenSection = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { extra: "" } });
+      expect(clearHiddenSection.status).toBe(422);
+      const showSavedSection = await request(app)
+        .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
+        .set(ownerHeaders)
+        .send({ data: { project: "Corrected project" } });
+      expect(showSavedSection.status).toBe(200);
+
       const readOnlyChildTamper = await request(app)
         .patch(`/api/forms/submissions/${submitRes.body.id}/data`)
         .set(ownerHeaders)
@@ -1957,6 +2022,7 @@ describe("Fleet Backend API Integration Tests", () => {
       const preservedData = await request(app).get(
         `/api/forms/submissions/${submitRes.body.id}`,
       );
+      expect(preservedData.body.data.extra).toBe("Saved detail");
       expect(preservedData.body.data.passengers).toEqual([
         { name: "Ana Reyes", role: "Driver" },
       ]);

@@ -114,6 +114,27 @@ describe("validateFormSchema", () => {
       'Required field "Project" is hidden by a rule and has no default.',
     );
   });
+
+  it("validates section rules against another input field and rejects non-visibility actions", () => {
+    const schema = {
+      sections: [
+        { title: "Input", fields: [{ key: "count", type: "number", label: "Count" }] },
+        { title: "Details", fields: [{ key: "note", type: "text", label: "Note" }],
+          rules: [{ when: { field: "count", operator: "eq", value: 3 }, show: false }] },
+      ],
+    };
+    expect(validateFormSchema(schema, new Set())).toEqual([]);
+    const invalid = structuredClone(schema);
+    invalid.sections[1].rules = [
+      { when: { field: "note", operator: "eq", value: 3 }, show: false, required: true },
+      { when: { field: "count", operator: "eq", value: "3" }, show: false },
+    ];
+    expect(validateFormSchema(invalid, new Set())).toEqual(expect.arrayContaining([
+      'Section "Details" rule must reference a field in another section.',
+      'Section "Details" rules support visibility only.',
+      'Section "Details" rule requires numeric match values.',
+    ]));
+  });
 });
 
 describe("validateFormWorkflow", () => {
@@ -184,6 +205,113 @@ describe("evaluateFormCutoff", () => {
 });
 
 describe("validateFormSubmission", () => {
+  it("uses row-local typed visibility sources instead of same-named root sources", async () => {
+    const schema = { sections: [{ title: "Input", fields: [
+      { key: "flag", type: "text", label: "Root flag" },
+      { key: "rows", type: "repeater", label: "Rows", rowFields: [
+        { key: "flag", type: "checkbox", label: "Row flag" },
+        { key: "answer", type: "text", label: "Answer", required: true, visibility: {
+          mode: "show_when", match: "all", conditions: [{ field: "flag", operator: "eq", value: true }],
+        } },
+      ] },
+    ] }] };
+    expect(validateFormSchema(schema, new Set())).toEqual([]);
+    const result = await validateFormSubmission(schema, {
+      flag: "root", rows: [{ flag: false }, { flag: true }],
+    }, async () => null);
+    expect(result.errors).toEqual(["Answer is required."]);
+    const tamper = await validateFormSubmission(schema, {
+      flag: "root", rows: [{ flag: false, answer: "hidden" }],
+    }, async () => null);
+    expect(tamper.errors).toContain('Hidden field "rows[0].answer" cannot be submitted.');
+  });
+
+  it("applies explicit All/Any visibility and typed comparisons like the frontend", async () => {
+    const conditions = [
+      { field: "entity", operator: "eq", value: "GVE" },
+      { field: "count", operator: "in", value: [2, 3] },
+      { field: "flag", operator: "eq", value: false },
+    ];
+    const schema = {
+      sections: [
+        { title: "Input", fields: [
+          { key: "entity", type: "text", label: "Entity" },
+          { key: "count", type: "number", label: "Count" },
+          { key: "flag", type: "checkbox", label: "Flag" },
+        ] },
+        { title: "Details", visibility: { mode: "show_when", match: "all", conditions },
+          fields: [{ key: "note", type: "text", label: "Note", required: true,
+            rules: [{ when: conditions[0], show: true }] }] },
+      ],
+    };
+    expect(validateFormSchema(schema, new Set())).toEqual([]);
+    const validate = (data: unknown, previous?: Record<string, unknown>) =>
+      validateFormSubmission(schema, data, async () => null, async () => null, previous);
+    for (const entity of [undefined, "", "OTHER", "GVE"]) {
+      const result = await validate({ entity, count: 2, flag: false });
+      expect(result.errors.includes("Note is required.")).toBe(entity === "GVE");
+    }
+    expect((await validate({ entity: "OTHER", count: 2, flag: false, note: "tamper" })).errors)
+      .toContain('Hidden field "note" cannot be submitted.');
+    const previous = { entity: "GVE", count: 2, flag: false, note: "saved" };
+    expect((await validate({ ...previous, entity: "OTHER" }, previous)).errors).toEqual([]);
+    expect((await validate({ ...previous, entity: "OTHER", note: "" }, previous)).errors)
+      .toContain('Hidden field "note" cannot be submitted.');
+    schema.sections[1].visibility.match = "any";
+    expect((await validate({ entity: "OTHER", count: 0, flag: false })).errors)
+      .toContain("Note is required.");
+    schema.sections[1].visibility.mode = "hide_when";
+    expect((await validate({ entity: "OTHER", count: 0, flag: false })).errors).toEqual([]);
+    schema.sections[1].visibility.match = "all";
+    expect((await validate({ entity: "GVE", count: "2", flag: false })).errors)
+      .toContain("Note is required.");
+  });
+
+  it("rejects ambiguous, empty, mistyped and self-section visibility conditions", () => {
+    const schema = {
+      sections: [
+        { title: "Input", fields: [{ key: "count", type: "number", label: "Count" }] },
+        { title: "Details", fields: [{ key: "note", type: "text", label: "Note" }],
+          visibility: { mode: "show_when", match: "all",
+            conditions: [{ field: "count", operator: "eq", value: "3" }] },
+          rules: [{ when: { field: "count", operator: "exists" }, show: true }] },
+      ],
+    };
+    expect(validateFormSchema(schema, new Set())).toEqual(expect.arrayContaining([
+      'Section "Details" cannot mix visibility conditions with legacy visibility effects.',
+      'Section "Details" visibility requires valid typed match values.',
+    ]));
+    schema.sections[1].visibility.conditions[0].field = "note";
+    expect(validateFormSchema(schema, new Set())).toContain(
+      'Section "Details" visibility references an unavailable source field.',
+    );
+    schema.sections[1].visibility.conditions = [];
+    expect(validateFormSchema(schema, new Set())).toContain(
+      'Section "Details" has an invalid visibility configuration.',
+    );
+  });
+
+  it("validates hidden sections and preserves unchanged answers on updates", async () => {
+    const schema = {
+      sections: [
+        { title: "Input", fields: [{ key: "count", type: "number", label: "Count" }] },
+        { title: "Details", rules: [{ when: { field: "count", operator: "eq", value: 3 }, show: false }],
+          fields: [{ key: "note", type: "text", label: "Note", required: true,
+            rules: [{ when: { field: "count", operator: "eq", value: 3 }, show: true }] }] },
+      ],
+    };
+    const validate = (data: unknown, previous?: Record<string, unknown>) =>
+      validateFormSubmission(schema, data, async () => null, async () => null, previous);
+    expect((await validate({ count: 3 })).errors).toEqual([]);
+    expect((await validate({ count: 2 })).errors).toContain("Note is required.");
+    expect((await validate({ count: 3, note: "sent" })).errors)
+      .toContain('Hidden field "note" cannot be submitted.');
+    const previous = { count: 2, note: "saved" };
+    expect((await validate({ count: 3, note: "saved" }, previous)).errors).toEqual([]);
+    expect((await validate({ count: 3, note: "changed" }, previous)).errors)
+      .toContain('Hidden field "note" cannot be submitted.');
+  });
+
   it("validates required fields and snapshots active LOV labels", async () => {
     const result = await validateFormSubmission(
       validSchema,
@@ -302,6 +430,44 @@ describe("validateFormSubmission", () => {
         "Name is required.",
       ]),
     );
+  });
+
+  it("preserves unchanged hidden answers on updates but rejects hidden modifications", async () => {
+    const schema = {
+      sections: [{
+        fields: [
+          { key: "choice", type: "text", label: "Choice" },
+          {
+            key: "answer", type: "text", label: "Answer",
+            rules: [{ when: { field: "choice", operator: "eq", value: "hide" }, show: false }],
+          },
+          {
+            key: "rows", type: "repeater", label: "Rows",
+            rowFields: [{
+              key: "note", type: "text", label: "Note",
+              rules: [{ when: { field: "choice", operator: "eq", value: "hide" }, show: false }],
+            }],
+          },
+        ],
+      }],
+    };
+    const previous = { choice: "show", answer: "saved", rows: [{ note: "saved note" }] };
+    const unchanged = { ...previous, choice: "hide" };
+    const validate = (data: unknown, previousData?: Record<string, unknown>) =>
+      validateFormSubmission(schema, data, async () => null, async () => null, previousData);
+
+    expect((await validate(unchanged, previous)).errors).toEqual([]);
+    expect((await validate(unchanged)).errors).toEqual(expect.arrayContaining([
+      'Hidden field "answer" cannot be submitted.',
+      'Hidden field "rows[0].note" cannot be submitted.',
+    ]));
+    expect((await validate(
+      { ...unchanged, answer: "changed", rows: [{ note: "changed" }] },
+      previous,
+    )).errors).toEqual(expect.arrayContaining([
+      'Hidden field "answer" cannot be submitted.',
+      'Hidden field "rows[0].note" cannot be submitted.',
+    ]));
   });
 });
 

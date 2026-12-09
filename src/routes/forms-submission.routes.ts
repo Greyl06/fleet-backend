@@ -907,6 +907,7 @@ formsSubmissionRouter.patch(
         nextData,
         resolveActiveLovLabel,
         resolveActiveEntityLabel,
+        previousData,
       );
       if (validation.errors.length) {
         return res.status(422).json({

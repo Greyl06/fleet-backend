@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 type JsonRecord = Record<string, unknown>;
 
 const MAX_SCHEMA_BYTES = 256 * 1024;
@@ -96,12 +98,117 @@ export function validateFormSchema(
       .filter((key): key is string => typeof key === "string"),
   );
   const seenRootKeys = new Set<string>();
+  const rootSources = new Map(rootFields.filter(isRecord).map((field) => [field.key, field]));
+  const validateVisibility = (
+    node: JsonRecord, owner: string, sources: Map<unknown, JsonRecord>,
+    excluded = new Set<unknown>(),
+  ) => {
+    if (node.visibility === undefined) return;
+    const config = node.visibility;
+    if (!isRecord(config) ||
+      !["show_when", "hide_when"].includes(String(config.mode)) ||
+      !["all", "any"].includes(String(config.match)) ||
+      !Array.isArray(config.conditions) || config.conditions.length === 0) {
+      errors.push(`${owner} has an invalid visibility configuration.`);
+      return;
+    }
+    if (Array.isArray(node.rules) &&
+      node.rules.some((rule) => isRecord(rule) && rule.show !== undefined))
+      errors.push(`${owner} cannot mix visibility conditions with legacy visibility effects.`);
+    config.conditions.forEach((condition) => {
+      if (!isRecord(condition)) {
+        errors.push(`${owner} has an invalid visibility condition.`);
+        return;
+      }
+      const source = sources.get(condition.field);
+      if (typeof condition.field !== "string" || !source || excluded.has(condition.field) ||
+        source.type === "notice" || source.type === "repeater")
+        errors.push(`${owner} visibility references an unavailable source field.`);
+      if (typeof condition.operator !== "string" || !RULE_OPERATORS.has(condition.operator))
+        errors.push(`${owner} visibility has an unsupported operator.`);
+      if (condition.operator === "exists") return;
+      const value = condition.value;
+      const multiple = condition.operator === "in" || condition.operator === "not_in";
+      const values = Array.isArray(value) ? value : [value];
+      if ((multiple && (!Array.isArray(value) || value.length === 0)) ||
+        (!multiple && Array.isArray(value)) ||
+        values.some((item) => source?.type === "number"
+          ? typeof item !== "number" || !Number.isFinite(item)
+          : source?.type === "checkbox"
+            ? multiple || typeof item !== "boolean"
+            : typeof item !== "string" || item.trim() === ""))
+        errors.push(`${owner} visibility requires valid typed match values.`);
+    });
+  };
+  const validateRuleValue = (rule: JsonRecord, owner: string) => {
+    if (!isRecord(rule.when) || rule.when.operator === "exists") return;
+    const when = rule.when;
+    const source = rootFields.filter(isRecord).find((field) => field.key === when.field);
+    if (!source) return;
+    const value = rule.when.value;
+    const multiple = rule.when.operator === "in" || rule.when.operator === "not_in";
+    if (
+      source.type === "number" &&
+      (multiple
+        ? !Array.isArray(value) || value.length === 0 ||
+          value.some((item) => typeof item !== "number" || !Number.isFinite(item))
+        : typeof value !== "number" || !Number.isFinite(value))
+    ) errors.push(`${owner} rule requires numeric match values.`);
+    if (source.type === "checkbox" && (multiple || typeof value !== "boolean"))
+      errors.push(`${owner} rule requires a checked or unchecked match value.`);
+  };
+
+  schema.sections.forEach((section) => {
+    if (!isRecord(section) || !Array.isArray(section.fields)) return;
+    const title = typeof section.title === "string" ? section.title : "Untitled";
+    validateVisibility(section, `Section "${title}"`, rootSources,
+      new Set(section.fields.filter(isRecord).map((field) => field.key)));
+    if (section.rules === undefined) return;
+    if (!Array.isArray(section.rules)) {
+      errors.push(`Section "${title}" rules must be an array.`);
+      return;
+    }
+    const ownKeys = new Set(
+      section.fields.filter(isRecord).map((field) => field.key),
+    );
+    section.rules.forEach((rule) => {
+      if (!isRecord(rule) || !isRecord(rule.when)) {
+        errors.push(`Section "${title}" has an invalid rule condition.`);
+        return;
+      }
+      const when = rule.when;
+      const source = rootFields.filter(isRecord).find((field) => field.key === when.field);
+      if (
+        typeof rule.when.field !== "string" ||
+        !rootKeys.has(rule.when.field) ||
+        ownKeys.has(rule.when.field) ||
+        !source || source.type === "notice" || source.type === "repeater"
+      ) {
+        errors.push(`Section "${title}" rule must reference a field in another section.`);
+      }
+      if (
+        typeof rule.when.operator !== "string" ||
+        !RULE_OPERATORS.has(rule.when.operator)
+      ) {
+        errors.push(`Section "${title}" has an unsupported rule operator.`);
+      }
+      if (
+        (rule.show !== undefined && typeof rule.show !== "boolean") ||
+        rule.required !== undefined ||
+        rule.enabled !== undefined
+      ) {
+        errors.push(`Section "${title}" rules support visibility only.`);
+      }
+      validateRuleValue(rule, `Section "${title}"`);
+    });
+  });
 
   const visitFields = (
     fields: unknown[],
     scope: string,
     siblingKeys: Set<string>,
     availableRuleKeys: Set<string>,
+    availableSources = rootSources,
   ) => {
     fields.forEach((candidate) => {
       if (!isRecord(candidate)) {
@@ -112,6 +219,7 @@ export function validateFormSchema(
       const key = typeof candidate.key === "string" ? candidate.key.trim() : "";
       const label =
         typeof candidate.label === "string" ? candidate.label.trim() : "";
+      validateVisibility(candidate, `Field "${label || key}"`, availableSources, new Set([key]));
       if (!key) errors.push(`Field "${label}" is missing a key.`);
       else if (siblingKeys.has(key))
         errors.push(`Field key "${scope}${key}" is duplicated.`);
@@ -154,6 +262,7 @@ export function validateFormSchema(
             );
             return;
           }
+          validateRuleValue(rule, `Field "${label || key}"`);
           if (
             typeof rule.when.field !== "string" ||
             !availableRuleKeys.has(rule.when.field)
@@ -196,6 +305,9 @@ export function validateFormSchema(
           `${scope}${key}.`,
           childKeys,
           rowRuleKeys,
+          new Map([...rootSources, ...candidate.rowFields.filter(isRecord).map(
+            (field): [unknown, JsonRecord] => [field.key, field],
+          )]),
         );
       }
     });
@@ -421,19 +533,18 @@ function isPresent(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
 }
 
-function matchesRule(rule: JsonRecord, values: JsonRecord): boolean {
-  if (!isRecord(rule.when)) return false;
-  const actual = values[String(rule.when.field)];
-  switch (rule.when.operator) {
+function matchesCondition(condition: JsonRecord, values: JsonRecord): boolean {
+  const actual = values[String(condition.field)];
+  switch (condition.operator) {
     case "eq":
-      return actual === rule.when.value;
+      return actual === condition.value;
     case "neq":
-      return actual !== rule.when.value;
+      return actual !== condition.value;
     case "in":
-      return Array.isArray(rule.when.value) && rule.when.value.includes(actual);
+      return Array.isArray(condition.value) && condition.value.includes(actual);
     case "not_in":
       return (
-        Array.isArray(rule.when.value) && !rule.when.value.includes(actual)
+        Array.isArray(condition.value) && !condition.value.includes(actual)
       );
     case "exists":
       return isPresent(actual);
@@ -442,11 +553,34 @@ function matchesRule(rule: JsonRecord, values: JsonRecord): boolean {
   }
 }
 
+function matchesRule(rule: JsonRecord, values: JsonRecord): boolean {
+  return isRecord(rule.when) && matchesCondition(rule.when, values);
+}
+
+function isNodeVisible(node: JsonRecord, values: JsonRecord): boolean {
+  if (isRecord(node.visibility) && Array.isArray(node.visibility.conditions)) {
+    const config = node.visibility;
+    const conditions = node.visibility.conditions;
+    const match = (condition: unknown) => isRecord(condition) && matchesCondition(condition, values);
+    const matches = conditions.length > 0 &&
+      (config.match === "all" ? conditions.every(match) : conditions.some(match));
+    return config.mode === "show_when" ? matches : !matches;
+  }
+  let visible = true;
+  if (Array.isArray(node.rules)) {
+    node.rules.filter(isRecord).forEach((rule) => {
+      if (matchesRule(rule, values) && typeof rule.show === "boolean") visible = rule.show;
+    });
+  }
+  return visible;
+}
+
 export async function validateFormSubmission(
   schema: unknown,
   payload: unknown,
   resolveLovLabel: LovLabelResolver,
   resolveEntityLabel: EntityLabelResolver = async () => null,
+  previousData?: JsonRecord,
 ): Promise<FormSubmissionValidation> {
   const errors: string[] = [];
   const labelSnapshots: FormSubmissionValidation["labelSnapshots"] = {};
@@ -460,11 +594,19 @@ export async function validateFormSubmission(
   const rootFields = schema.sections.flatMap((section) =>
     isRecord(section) && Array.isArray(section.fields) ? section.fields : [],
   );
+  const hiddenSectionKeys = new Set(
+    schema.sections.flatMap((section) =>
+      isRecord(section) && Array.isArray(section.fields) && !isNodeVisible(section, payload)
+        ? section.fields.filter(isRecord).map((field) => field.key)
+        : [],
+    ),
+  );
   const validateFields = async (
     fields: unknown[],
     values: JsonRecord,
     pathPrefix: string,
     ruleValues: JsonRecord,
+    previousValues?: JsonRecord,
   ): Promise<void> => {
     const fieldKeys = new Set(
       fields
@@ -489,17 +631,22 @@ export async function validateFormSubmission(
         continue;
       }
 
-      let visible = true;
+      const visible = isNodeVisible(candidate, ruleValues) &&
+        (Boolean(pathPrefix) || !hiddenSectionKeys.has(key));
       let required = candidate.required === true;
       if (Array.isArray(candidate.rules)) {
         candidate.rules.filter(isRecord).forEach((rule) => {
           if (!matchesRule(rule, ruleValues)) return;
-          if (typeof rule.show === "boolean") visible = rule.show;
           if (typeof rule.required === "boolean") required = rule.required;
         });
       }
       if (!visible) {
-        if (isPresent(value))
+        if (
+          Object.prototype.hasOwnProperty.call(values, key) &&
+          (previousValues
+            ? !isDeepStrictEqual(value, previousValues[key])
+            : isPresent(value))
+        )
           errors.push(`Hidden field "${fieldPath}" cannot be submitted.`);
         continue;
       }
@@ -536,6 +683,10 @@ export async function validateFormSubmission(
             rows[index],
             `${fieldPath}[${index}].`,
             { ...ruleValues, ...rows[index] },
+            Array.isArray(previousValues?.[key]) &&
+              isRecord(previousValues[key][index])
+              ? previousValues[key][index]
+              : undefined,
           );
         }
         continue;
@@ -581,7 +732,7 @@ export async function validateFormSubmission(
     }
   };
 
-  await validateFields(rootFields, payload, "", payload);
+  await validateFields(rootFields, payload, "", payload, previousData);
   return { errors, labelSnapshots };
 }
 
