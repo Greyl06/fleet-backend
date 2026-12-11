@@ -20,12 +20,17 @@ import {
   formVersionReadAccessRevisions,
   lovItems,
   lovLists,
+  pinBudgetItems,
+  projectPins,
   users,
   vehicles,
 } from "../db/schema.js";
 import { mapInternalRole } from "../auth/abilities.js";
+import { transitionRoles } from "../domain/workflow-roles.js";
 import { logger } from "../config/logger.js";
 import type { ReadPolicy } from "../domain/submission-access.js";
+import { resolveStagePermissions } from "../domain/form-evaluation.js";
+import { formatBudgetAmount } from "../domain/pin.js";
 
 export const STATUS_CATEGORIES = new Set([
   "draft",
@@ -179,12 +184,10 @@ export function projectVisibleSubmissionData(
   const fieldPermissions = isRecord(stage?.fieldPermissions)
     ? stage.fieldPermissions
     : {};
+  const resolvedPermissions = resolveStagePermissions(schema, fieldPermissions, role,
+    strictFieldAccess ? "hidden" : "read");
   const canViewField = (path: string): boolean => {
-    const permissions = fieldPermissions[path];
-    const access = isRecord(permissions) ? permissions[role] : undefined;
-    return strictFieldAccess
-      ? access === "read" || access === "edit"
-      : access !== "hidden";
+    return resolvedPermissions[path] !== "hidden";
   };
   const projectedPaths = new Set<string>();
   const fieldAccess: Record<string, "read" | "edit"> = {};
@@ -223,9 +226,7 @@ export function projectVisibleSubmissionData(
       const path = prefix ? `${prefix}.${field.key}` : field.key;
       if (!canViewField(path)) return [];
       projectedPaths.add(path);
-      const permissions = fieldPermissions[path];
-      fieldAccess[path] =
-        isRecord(permissions) && permissions[role] === "edit" ? "edit" : "read";
+      fieldAccess[path] = resolvedPermissions[path] === "edit" ? "edit" : "read";
       return [
         {
           ...field,
@@ -321,10 +322,15 @@ export async function resolveDepartmentHeadUserId(
     : null;
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function resolveActiveEntityLabel(
   entity: string,
   id: string,
+  context?: { field: Record<string, unknown>; values: Record<string, unknown> },
 ): Promise<string | null> {
+  if (!UUID_REGEX.test(id)) return null;
   if (entity === "drivers") {
     const [driver] = await db
       .select({ name: users.name })
@@ -337,6 +343,65 @@ export async function resolveActiveEntityLabel(
         ),
       );
     return driver?.name ?? null;
+  }
+  if (entity === "pins") {
+    const [pin] = await db
+      .select({
+        pinNumber: projectPins.pinNumber,
+        projectName: projectPins.projectName,
+      })
+      .from(projectPins)
+      .where(and(eq(projectPins.id, id), eq(projectPins.status, "active")));
+    return pin ? `${pin.pinNumber} — ${pin.projectName}` : null;
+  }
+  if (entity === "pin_budget_items") {
+    const [row] = await db
+      .select({
+        pinId: pinBudgetItems.pinId,
+        budgetId: pinBudgetItems.budgetId,
+        description: pinBudgetItems.description,
+        quantity: pinBudgetItems.quantity,
+        uom: pinBudgetItems.uom,
+        noOfDays: pinBudgetItems.noOfDays,
+        totalCost: pinBudgetItems.totalCost,
+        forms: pinBudgetItems.forms,
+      })
+      .from(pinBudgetItems)
+      .innerJoin(projectPins, eq(pinBudgetItems.pinId, projectPins.id))
+      .where(
+        and(eq(pinBudgetItems.id, id), eq(projectPins.status, "active")),
+      );
+    if (!row) return null;
+
+    const dataSource = isRecord(context?.field?.dataSource)
+      ? context.field.dataSource
+      : null;
+    if (
+      typeof dataSource?.dependsOnField === "string" &&
+      dataSource.dependsOnField
+    ) {
+      const selectedPinId = context?.values?.[dataSource.dependsOnField];
+      if (
+        typeof selectedPinId === "string" &&
+        selectedPinId.trim() !== "" &&
+        row.pinId !== selectedPinId
+      ) {
+        return null;
+      }
+    }
+    if (
+      typeof dataSource?.filterByForm === "string" &&
+      dataSource.filterByForm.trim() !== ""
+    ) {
+      if (
+        row.forms.trim().toUpperCase() !==
+        dataSource.filterByForm.trim().toUpperCase()
+      ) {
+        return null;
+      }
+    }
+
+    return `${row.budgetId} · ${row.description} (${Number(row.quantity)} ${row.uom || "unit"} × ${Number(row.noOfDays)}d · ₱${formatBudgetAmount(Number(row.totalCost))})`;
   }
   if (entity !== "vehicles") return null;
   const [vehicle] = await db
@@ -360,6 +425,7 @@ export function findHiddenSubmissionFields(
   const permissions = isRecord(stage?.fieldPermissions)
     ? stage.fieldPermissions
     : {};
+  const resolvedPermissions = resolveStagePermissions(schema, permissions, role, "edit");
   const hidden: string[] = [];
   const hasValue = (value: unknown) =>
     value !== undefined &&
@@ -375,10 +441,7 @@ export function findHiddenSubmissionFields(
     fields.forEach((field) => {
       if (!isRecord(field) || typeof field.key !== "string") return;
       const path = prefix ? `${prefix}.${field.key}` : field.key;
-      const fieldPermissions = permissions[path];
-      const access = isRecord(fieldPermissions)
-        ? fieldPermissions[role]
-        : undefined;
+      const access = resolvedPermissions[path];
       const value = values[field.key];
       if (access === "hidden" && hasValue(value)) {
         hidden.push(path);
@@ -410,30 +473,36 @@ export function currentSubmissionResponsibility(
   workflow: unknown,
   creator: { name: string; role: string },
   departmentHead: { name: string; role: string } | null,
+  stageAssignee?: { name: string; role: string } | null,
 ) {
   let currentAssignee: { name: string; role: string } | null = null;
   const normalizeAssignee = (assignee: { name: string; role: string }) => ({
     ...assignee,
     role: mapInternalRole(assignee.role) ?? assignee.role,
   });
+  const { stages, transitions } = workflowParts(isRecord(workflow) ? workflow : {});
+  const stage = stages.find((candidate) => candidate.id === stageId);
+  const scope =
+    typeof stage?.approverScope === "string"
+      ? stage.approverScope
+      : stageId === "submitted"
+        ? "department_head"
+        : "any_in_role";
+
   if (status === "returned") currentAssignee = normalizeAssignee(creator);
-  else if (stageId === "submitted" && departmentHead)
+  else if (scope === "specific_user" && stageAssignee)
+    currentAssignee = normalizeAssignee(stageAssignee);
+  else if (scope === "department_head" && departmentHead)
     currentAssignee = normalizeAssignee(departmentHead);
 
   if (["completed", "rejected", "cancelled"].includes(status))
     return { currentAssignee: null, currentResponsibleRoles: [] as string[] };
 
-  const { transitions } = workflowParts(isRecord(workflow) ? workflow : {});
   const currentResponsibleRoles = Array.from(
     new Set(
       transitions.flatMap((transition) => {
         if (transition.from !== stageId) return [];
-        const roles = Array.isArray(transition.roles)
-          ? transition.roles
-          : typeof transition.role === "string"
-            ? [transition.role]
-            : [];
-        return roles.filter((role): role is string => typeof role === "string");
+        return transitionRoles(transition);
       }),
     ),
   );

@@ -11,6 +11,7 @@ import {
   vehicles,
 } from "../db/schema.js";
 import { mapInternalRole } from "../auth/abilities.js";
+import { transitionRoles, userMatchesRoles } from "../domain/workflow-roles.js";
 import { requirePermission } from "../middleware/auth.js";
 import {
   protectTsrfIntake,
@@ -22,6 +23,11 @@ import {
   validateFormSubmission,
 } from "../domain/form-definition.js";
 import { calculateOdometerUpdate } from "../domain/odometer.js";
+import {
+  applyCalculatedFields,
+  resolveStagePermissions,
+} from "../domain/form-evaluation.js";
+import { dispatchWorkflowTransitionEmail } from "../services/workflow-notification.service.js";
 import {
   createSubmissionAccessSchemas,
   effectiveReadWorkflow,
@@ -416,12 +422,37 @@ formsSubmissionRouter.post(
           });
 
       const schema = parseJson(version.schemaJson);
-      const data = req.body?.data;
+      const workflow = parseJson(version.workflowJson);
+      const { stages } = workflowParts(workflow);
+      const cutoffPolicy = isRecord(workflow.cutoff)
+        ? (workflow.cutoff as {
+            time: string;
+            timezone: string;
+            latePolicy: "flag" | "flag_and_exception_approval";
+            exceptionStage?: string;
+          })
+        : { time: "16:00", timezone: "Asia/Manila", latePolicy: "flag" as const };
+      const cutoff = evaluateFormCutoff(new Date(), cutoffPolicy);
+      const normalInitialStage = typeof workflow.initialStage === "string" ? workflow.initialStage : "submitted";
+      const initialStage = cutoff.isLate && cutoffPolicy.latePolicy === "flag_and_exception_approval" &&
+        cutoffPolicy.exceptionStage ? cutoffPolicy.exceptionStage : normalInitialStage;
+      const initialStageConfig = stages.find((stage) => stage.id === initialStage);
+      const initialStagePermissions = resolveStagePermissions(
+        schema,
+        stages.find((stage) => stage.id === normalInitialStage)?.fieldPermissions,
+        req.user?.role ?? "",
+        "edit",
+      );
+      const data = isRecord(req.body?.data)
+        ? applyCalculatedFields(schema, req.body.data, initialStagePermissions)
+        : req.body?.data;
       const validation = await validateFormSubmission(
         schema,
         data,
         resolveActiveLovLabel,
         resolveActiveEntityLabel,
+        undefined,
+        initialStagePermissions,
       );
       if (validation.errors.length) {
         return res.status(422).json({
@@ -447,35 +478,10 @@ formsSubmissionRouter.post(
         }
       }
 
-      const workflow = parseJson(version.workflowJson);
-      const { stages } = workflowParts(workflow);
-      const cutoffPolicy = isRecord(workflow.cutoff)
-        ? (workflow.cutoff as {
-            time: string;
-            timezone: string;
-            latePolicy: "flag" | "flag_and_exception_approval";
-            exceptionStage?: string;
-          })
-        : {
-            time: "16:00",
-            timezone: "Asia/Manila",
-            latePolicy: "flag" as const,
-          };
-      const cutoff = evaluateFormCutoff(new Date(), cutoffPolicy);
-      const normalInitialStage =
-        typeof workflow.initialStage === "string"
-          ? workflow.initialStage
-          : "submitted";
-      const initialStage =
-        cutoff.isLate &&
-        cutoffPolicy.latePolicy === "flag_and_exception_approval" &&
-        cutoffPolicy.exceptionStage
-          ? cutoffPolicy.exceptionStage
-          : normalInitialStage;
       const hiddenFields = findHiddenSubmissionFields(
         schema,
         workflow,
-        initialStage,
+        normalInitialStage,
         req.user?.role ?? "",
         data,
       );
@@ -487,9 +493,6 @@ formsSubmissionRouter.post(
             (field) => `Hidden field "${field}" cannot be submitted.`,
           ),
         });
-      const initialStageConfig = stages.find(
-        (stage) => stage.id === initialStage,
-      );
       const initialStatus =
         typeof initialStageConfig?.statusCategory === "string" &&
         STATUS_CATEGORIES.has(initialStageConfig.statusCategory)
@@ -653,11 +656,7 @@ formsSubmissionRouter.post(
         return res
           .status(409)
           .json({ error: "Workflow transition is not configured" });
-      const allowedRoles = Array.isArray(transition.roles)
-        ? transition.roles
-        : typeof transition.role === "string"
-          ? [transition.role]
-          : [];
+      const allowedRoles = transitionRoles(transition);
       const isOwnerCancellation =
         !canReviewSubmission &&
         submission.createdById === req.user?.id &&
@@ -669,17 +668,34 @@ formsSubmissionRouter.post(
           error:
             "Requestors may only resubmit their own returned request or cancel their own configured request.",
         });
-      if (!req.user || !allowedRoles.includes(req.user.role))
+      if (!req.user || !userMatchesRoles(req.user, allowedRoles))
         return res
           .status(403)
           .json({ error: "Role is not allowed to perform this transition" });
+      const currentStageScope =
+        typeof currentStage?.approverScope === "string"
+          ? currentStage.approverScope
+          : submission.stage === "submitted"
+            ? "department_head"
+            : "any_in_role";
       if (
-        submission.stage === "submitted" &&
+        currentStageScope === "department_head" &&
         req.user.role === "approver" &&
         submission.departmentHeadUserId !== req.user.id
       ) {
         return res.status(403).json({
           error: "Only the assigned department head can approve this request.",
+        });
+      }
+      if (
+        currentStageScope === "specific_user" &&
+        typeof currentStage?.assignedUserId === "string" &&
+        currentStage.assignedUserId &&
+        req.user.role !== "admin" &&
+        req.user.id !== currentStage.assignedUserId
+      ) {
+        return res.status(403).json({
+          error: "Only the designated stage assignee can perform this transition.",
         });
       }
 
@@ -804,6 +820,31 @@ formsSubmissionRouter.post(
           .status(409)
           .json({ error: "Submission stage changed; reload and retry" });
       const updated = transitionResult.submission;
+      const [definition] = await db
+        .select({ key: formDefinitions.key, name: formDefinitions.name })
+        .from(formDefinitions)
+        .where(eq(formDefinitions.id, version.formDefinitionId));
+      void dispatchWorkflowTransitionEmail({
+        submissionId: updated.id,
+        submissionNumber: updated.submissionNumber,
+        formKey: definition?.key ?? "tsrf",
+        formName: definition?.name ?? "Form Submission",
+        fromStageLabel:
+          typeof currentStage?.label === "string"
+            ? currentStage.label
+            : submission.stage,
+        toStageId: toStage,
+        toStageLabel:
+          typeof targetStage?.label === "string" ? targetStage.label : toStage,
+        statusCategory: nextStatus,
+        actorName: req.user!.name,
+        actorRole: req.user!.role,
+        comment: typeof comment === "string" && comment.trim() ? comment.trim() : null,
+        createdById: updated.createdById,
+        departmentHeadUserId: updated.departmentHeadUserId ?? null,
+        workflow,
+        transition,
+      });
       res.json({
         id: updated.id,
         submissionNumber: updated.submissionNumber,
@@ -870,6 +911,8 @@ formsSubmissionRouter.patch(
           .status(500)
           .json({ error: "Stored submission data is invalid" });
       const schema = parseJson(version.schemaJson);
+      const isAdmin = ability?.can("manage", "all") ?? false;
+      const resolvedPermissions = resolveStagePermissions(schema, stagePermissions, req.user?.role ?? "", isAdmin ? "edit" : "hidden");
       const schemaFields =
         isRecord(schema) && Array.isArray(schema.sections)
           ? schema.sections.flatMap((section) =>
@@ -883,24 +926,17 @@ formsSubmissionRouter.patch(
         previousData,
         req.body.data,
       );
-      const nextData = mergeFormChanges(
-        schemaFields,
-        previousData,
-        req.body.data,
+      const nextData = applyCalculatedFields(
+        schema,
+        mergeFormChanges(schemaFields, previousData, req.body.data),
+        resolvedPermissions,
       );
-      const isAdmin = ability?.can("manage", "all") ?? false;
-      if (!isAdmin) {
-        const role = req.user?.role ?? "";
-        const denied = changedPaths.filter((path) => {
-          const fieldPermission = stagePermissions[path];
-          return !isRecord(fieldPermission) || fieldPermission[role] !== "edit";
+      const denied = changedPaths.filter((path) => resolvedPermissions[path] !== "edit");
+      if (denied.length)
+        return res.status(403).json({
+          error: "Fields are not editable for this role at the current stage",
+          fields: denied,
         });
-        if (denied.length)
-          return res.status(403).json({
-            error: "Fields are not editable for this role at the current stage",
-            fields: denied,
-          });
-      }
 
       const validation = await validateFormSubmission(
         schema,
@@ -908,6 +944,7 @@ formsSubmissionRouter.patch(
         resolveActiveLovLabel,
         resolveActiveEntityLabel,
         previousData,
+        resolvedPermissions,
       );
       if (validation.errors.length) {
         return res.status(422).json({
@@ -920,7 +957,10 @@ formsSubmissionRouter.patch(
           .update(formSubmissions)
           .set({
             dataJson: JSON.stringify(nextData),
-            labelSnapshotsJson: JSON.stringify(validation.labelSnapshots),
+            labelSnapshotsJson: JSON.stringify({
+              ...parseJson(submission.labelSnapshotsJson),
+              ...validation.labelSnapshots,
+            }),
             updatedAt: new Date(),
           })
           .where(
@@ -1011,15 +1051,10 @@ formsSubmissionRouter.get(
           ?.statusCategory === "returned";
       const hasOwnerResubmitTransition =
         transitions.some((transition) => {
-          const roles = Array.isArray(transition.roles)
-            ? transition.roles
-            : typeof transition.role === "string"
-              ? [transition.role]
-              : [];
           return (
             transition.from === submission.stage &&
             transition.to === initialStageId &&
-            roles.includes(req.user?.role ?? "")
+            userMatchesRoles(req.user, transitionRoles(transition))
           );
         }) ||
         (isReturnedStage &&
@@ -1035,14 +1070,37 @@ formsSubmissionRouter.get(
         hasOwnerResubmitTransition
           ? initialStageId
           : null;
+      const currentStageForRead = stages.find(
+        (stage) => stage.id === submission.stage,
+      );
+      const currentStageScopeForRead =
+        typeof currentStageForRead?.approverScope === "string"
+          ? currentStageForRead.approverScope
+          : submission.stage === "submitted"
+            ? "department_head"
+            : "any_in_role";
       const [departmentHead] =
-        submission.departmentHeadUserId && submission.stage === "submitted"
+        submission.departmentHeadUserId && currentStageScopeForRead === "department_head"
           ? await db
               .select({ name: users.name, role: users.role })
               .from(users)
               .where(
                 and(
                   eq(users.id, submission.departmentHeadUserId),
+                  eq(users.status, "active"),
+                ),
+              )
+          : [];
+      const [stageAssignee] =
+        currentStageScopeForRead === "specific_user" &&
+        typeof currentStageForRead?.assignedUserId === "string" &&
+        currentStageForRead.assignedUserId
+          ? await db
+              .select({ name: users.name, role: users.role })
+              .from(users)
+              .where(
+                and(
+                  eq(users.id, currentStageForRead.assignedUserId),
                   eq(users.status, "active"),
                 ),
               )
@@ -1058,6 +1116,12 @@ formsSubmissionRouter.get(
               role: mapInternalRole(departmentHead.role) ?? departmentHead.role,
             }
           : null,
+        stageAssignee
+          ? {
+              name: stageAssignee.name,
+              role: mapInternalRole(stageAssignee.role) ?? stageAssignee.role,
+            }
+          : null,
       );
       const { dataJson, labelSnapshotsJson, ...submissionFields } = submission;
       const [definition] = await db
@@ -1068,12 +1132,8 @@ formsSubmissionRouter.get(
         return res.status(404).json({ error: "Form submission not found" });
       const availableTransitions = transitions.flatMap((transition) => {
         if (transition.from !== submission.stage) return [];
-        const roles = Array.isArray(transition.roles)
-          ? transition.roles
-          : typeof transition.role === "string"
-            ? [transition.role]
-            : [];
-        if (!req.user || !roles.includes(req.user.role)) return [];
+        if (!req.user || !userMatchesRoles(req.user, transitionRoles(transition)))
+          return [];
         const target = stages.find((stage) => stage.id === transition.to);
         if (
           !target ||
@@ -1090,9 +1150,17 @@ formsSubmissionRouter.get(
           if (target.id !== resubmitStage && !ownerCancellation) return [];
         }
         if (
-          submission.stage === "submitted" &&
+          currentStageScopeForRead === "department_head" &&
           req.user.role === "approver" &&
           submission.departmentHeadUserId !== req.user.id
+        )
+          return [];
+        if (
+          currentStageScopeForRead === "specific_user" &&
+          typeof currentStageForRead?.assignedUserId === "string" &&
+          currentStageForRead.assignedUserId &&
+          req.user.role !== "admin" &&
+          req.user.id !== currentStageForRead.assignedUserId
         )
           return [];
         return [

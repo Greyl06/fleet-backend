@@ -1,4 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import { evaluateFormState, MAX_CONDITION_DEPTH, MAX_CONDITIONS, normalizeRuleOperator, sectionAccessKey } from "./form-evaluation.js";
+import type { StagePermissions } from "./form-evaluation.js";
+import { transitionRoles, WORKFLOW_ROLE_GROUPS } from "./workflow-roles.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -10,13 +13,15 @@ const FIELD_TYPES = new Set([
   "date",
   "time",
   "select",
+  "radio",
   "lookup",
   "entity_lookup",
   "checkbox",
+  "signature",
   "notice",
   "repeater",
 ]);
-const RULE_OPERATORS = new Set(["eq", "neq", "in", "not_in", "exists"]);
+const RULE_OPERATORS = new Set(["eq", "neq", "in", "not_in", "exists", "is_empty", "is_not_empty"]);
 const STATUS_CATEGORIES = new Set([
   "draft",
   "in_review",
@@ -27,13 +32,11 @@ const STATUS_CATEGORIES = new Set([
   "rejected",
   "cancelled",
 ]);
-const WORKFLOW_ROLES = new Set([
-  "admin",
-  "fleet_team",
-  "procurement",
-  "finance",
-  "approver",
-  "department_requester",
+const NOTIFY_TARGETS = new Set([
+  "requestor",
+  "department_head",
+  "target_stage_roles",
+  "assigned_user",
 ]);
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -103,32 +106,45 @@ export function validateFormSchema(
     node: JsonRecord, owner: string, sources: Map<unknown, JsonRecord>,
     excluded = new Set<unknown>(),
   ) => {
-    if (node.visibility === undefined) return;
     const config = node.visibility;
-    if (!isRecord(config) ||
-      !["show_when", "hide_when"].includes(String(config.mode)) ||
-      !["all", "any"].includes(String(config.match)) ||
-      !Array.isArray(config.conditions) || config.conditions.length === 0) {
+    if (config !== undefined && (!isRecord(config) ||
+      !["show_when", "hide_when"].includes(String(config.mode)))) {
       errors.push(`${owner} has an invalid visibility configuration.`);
       return;
     }
-    if (Array.isArray(node.rules) &&
+    if (config && Array.isArray(node.rules) &&
       node.rules.some((rule) => isRecord(rule) && rule.show !== undefined))
       errors.push(`${owner} cannot mix visibility conditions with legacy visibility effects.`);
-    config.conditions.forEach((condition) => {
+    let count = 0;
+    const visit = (condition: unknown, depth = 0): void => {
+      if (++count > MAX_CONDITIONS || depth > MAX_CONDITION_DEPTH) {
+        if (count === MAX_CONDITIONS + 1 || depth === MAX_CONDITION_DEPTH + 1)
+          errors.push(`${owner} conditions exceed the depth or size limit.`);
+        return;
+      }
       if (!isRecord(condition)) {
         errors.push(`${owner} has an invalid visibility condition.`);
+        return;
+      }
+      if ("conditions" in condition) {
+        if (!["all", "any"].includes(String(condition.match)) ||
+          !Array.isArray(condition.conditions) || condition.conditions.length === 0) {
+          errors.push(`${owner} has an invalid visibility configuration.`);
+          return;
+        }
+        condition.conditions.forEach((child) => visit(child, depth + 1));
         return;
       }
       const source = sources.get(condition.field);
       if (typeof condition.field !== "string" || !source || excluded.has(condition.field) ||
         source.type === "notice" || source.type === "repeater")
         errors.push(`${owner} visibility references an unavailable source field.`);
-      if (typeof condition.operator !== "string" || !RULE_OPERATORS.has(condition.operator))
+      const operator = normalizeRuleOperator(condition.operator);
+      if (typeof operator !== "string" || !RULE_OPERATORS.has(operator))
         errors.push(`${owner} visibility has an unsupported operator.`);
-      if (condition.operator === "exists") return;
+      if (["exists", "is_empty", "is_not_empty"].includes(String(operator))) return;
       const value = condition.value;
-      const multiple = condition.operator === "in" || condition.operator === "not_in";
+      const multiple = operator === "in" || operator === "not_in";
       const values = Array.isArray(value) ? value : [value];
       if ((multiple && (!Array.isArray(value) || value.length === 0)) ||
         (!multiple && Array.isArray(value)) ||
@@ -138,15 +154,18 @@ export function validateFormSchema(
             ? multiple || typeof item !== "boolean"
             : typeof item !== "string" || item.trim() === ""))
         errors.push(`${owner} visibility requires valid typed match values.`);
-    });
+    };
+    for (const group of [config, node.requireWhen, node.editableWhen]) {
+      if (group !== undefined) visit(group);
+    }
   };
-  const validateRuleValue = (rule: JsonRecord, owner: string) => {
-    if (!isRecord(rule.when) || rule.when.operator === "exists") return;
+  const validateRuleValue = (rule: JsonRecord, owner: string, sources = rootSources) => {
+    if (!isRecord(rule.when) || ["exists", "is_empty", "is_not_empty"].includes(String(normalizeRuleOperator(rule.when.operator)))) return;
     const when = rule.when;
-    const source = rootFields.filter(isRecord).find((field) => field.key === when.field);
+    const source = sources.get(when.field);
     if (!source) return;
     const value = rule.when.value;
-    const multiple = rule.when.operator === "in" || rule.when.operator === "not_in";
+    const multiple = ["in", "not_in"].includes(String(normalizeRuleOperator(rule.when.operator)));
     if (
       source.type === "number" &&
       (multiple
@@ -161,6 +180,24 @@ export function validateFormSchema(
   schema.sections.forEach((section) => {
     if (!isRecord(section) || !Array.isArray(section.fields)) return;
     const title = typeof section.title === "string" ? section.title : "Untitled";
+    if (
+      section.columnSpan !== undefined &&
+      !["full", "half"].includes(String(section.columnSpan))
+    ) {
+      errors.push(`Section "${title}" has an invalid column span.`);
+    }
+    if (
+      section.styleVariant !== undefined &&
+      !["default", "shaded", "accent"].includes(String(section.styleVariant))
+    ) {
+      errors.push(`Section "${title}" has an invalid style variant.`);
+    }
+    if (
+      section.badgeText !== undefined &&
+      (typeof section.badgeText !== "string" || section.badgeText.length > 120)
+    ) {
+      errors.push(`Section "${title}" badge text must be at most 120 characters.`);
+    }
     validateVisibility(section, `Section "${title}"`, rootSources,
       new Set(section.fields.filter(isRecord).map((field) => field.key)));
     if (section.rules === undefined) return;
@@ -188,7 +225,7 @@ export function validateFormSchema(
       }
       if (
         typeof rule.when.operator !== "string" ||
-        !RULE_OPERATORS.has(rule.when.operator)
+        !RULE_OPERATORS.has(String(normalizeRuleOperator(rule.when.operator)))
       ) {
         errors.push(`Section "${title}" has an unsupported rule operator.`);
       }
@@ -243,14 +280,127 @@ export function validateFormSchema(
             );
           }
         } else if (
-          !(
-            candidate.dataSource.kind === "entity" &&
-            ["vehicles", "drivers"].includes(
-              String(candidate.dataSource.entity),
-            )
+          candidate.dataSource.kind === "entity" &&
+          ["vehicles", "drivers", "pins", "pin_budget_items"].includes(
+            String(candidate.dataSource.entity),
           )
         ) {
+          if (candidate.dataSource.entity === "pin_budget_items") {
+            if (
+              candidate.dataSource.filterByForm !== undefined &&
+              typeof candidate.dataSource.filterByForm !== "string"
+            ) {
+              errors.push(
+                `Field "${label || key}" filterByForm must be a string.`,
+              );
+            }
+            if (candidate.dataSource.dependsOnField !== undefined) {
+              if (
+                typeof candidate.dataSource.dependsOnField !== "string" ||
+                !candidate.dataSource.dependsOnField.trim() ||
+                !rootKeys.has(candidate.dataSource.dependsOnField) ||
+                candidate.dataSource.dependsOnField === key
+              ) {
+                errors.push(
+                  `Field "${label || key}" dependsOnField references an unknown field.`,
+                );
+              }
+            }
+          }
+        } else {
           errors.push(`Field "${label || key}" has an invalid data source.`);
+        }
+      }
+
+      if (candidate.type === "radio") {
+        if (
+          candidate.choiceLayout !== undefined &&
+          !["horizontal", "vertical"].includes(String(candidate.choiceLayout))
+        ) {
+          errors.push(`Field "${label || key}" has an invalid choice layout.`);
+        }
+        const hasLov =
+          isRecord(candidate.dataSource) && candidate.dataSource.kind === "lov";
+        if (!hasLov) {
+          const opts = Array.isArray(candidate.options) ? candidate.options : [];
+          if (opts.length === 0) {
+            errors.push(`Choice field "${label || key}" needs at least one option.`);
+          } else {
+            const seenOpts = new Set<string>();
+            opts.forEach((opt) => {
+              if (
+                !isRecord(opt) ||
+                typeof opt.value !== "string" ||
+                typeof opt.label !== "string" ||
+                !opt.value.trim() ||
+                !opt.label.trim()
+              ) {
+                errors.push(`Choice field "${label || key}" has an invalid option.`);
+                return;
+              }
+              if (seenOpts.has(opt.value)) {
+                errors.push(
+                  `Choice field "${label || key}" has duplicate option value "${opt.value}".`,
+                );
+              }
+              seenOpts.add(opt.value);
+            });
+          }
+        }
+      }
+
+      if (candidate.calculation !== undefined) {
+        if (candidate.type !== "number" || !isRecord(candidate.calculation)) {
+          errors.push(
+            `Field "${label || key}" calculation is only supported on number fields.`,
+          );
+        } else {
+          if (
+            !["sum", "multiply", "subtract"].includes(
+              String(candidate.calculation.operation),
+            )
+          ) {
+            errors.push(
+              `Field "${label || key}" has an unsupported calculation operation.`,
+            );
+          }
+          if (
+            !Array.isArray(candidate.calculation.sourceFields) ||
+            candidate.calculation.sourceFields.some((sourceKey) => {
+              if (typeof sourceKey !== "string" || sourceKey === key) return true;
+              const target = availableSources.get(sourceKey);
+              return !target || target.type !== "number";
+            })
+          ) {
+            errors.push(
+              `Field "${label || key}" calculation must reference numeric fields.`,
+            );
+          }
+        }
+      }
+
+      if (candidate.autoFillFrom !== undefined) {
+        if (
+          !["text", "number"].includes(String(candidate.type)) ||
+          !isRecord(candidate.autoFillFrom)
+        ) {
+          errors.push(
+            `Field "${label || key}" auto-fill is only supported on text or number fields.`,
+          );
+        } else {
+          const source = availableSources.get(candidate.autoFillFrom.sourceField);
+          if (
+            typeof candidate.autoFillFrom.sourceField !== "string" ||
+            !source ||
+            candidate.autoFillFrom.sourceField === key ||
+            !["lookup", "entity_lookup"].includes(String(source.type)) ||
+            typeof candidate.autoFillFrom.attributeKey !== "string" ||
+            !candidate.autoFillFrom.attributeKey.trim()
+          ) {
+            errors.push(
+              `Field "${label || key}" auto-fill references an invalid lookup field.`,
+            );
+          }
         }
       }
 
@@ -262,7 +412,7 @@ export function validateFormSchema(
             );
             return;
           }
-          validateRuleValue(rule, `Field "${label || key}"`);
+          validateRuleValue(rule, `Field "${label || key}"`, availableSources);
           if (
             typeof rule.when.field !== "string" ||
             !availableRuleKeys.has(rule.when.field)
@@ -273,19 +423,10 @@ export function validateFormSchema(
           }
           if (
             typeof rule.when.operator !== "string" ||
-            !RULE_OPERATORS.has(rule.when.operator)
+            !RULE_OPERATORS.has(String(normalizeRuleOperator(rule.when.operator)))
           ) {
             errors.push(
               `Field "${label || key}" has an unsupported rule operator.`,
-            );
-          }
-          if (
-            rule.show === false &&
-            (candidate.required === true || rule.required === true) &&
-            !Object.prototype.hasOwnProperty.call(candidate, "defaultValue")
-          ) {
-            errors.push(
-              `Required field "${label || key}" is hidden by a rule and has no default.`,
             );
           }
         });
@@ -294,7 +435,7 @@ export function validateFormSchema(
       if (Array.isArray(candidate.rowFields)) {
         const childKeys = new Set<string>();
         const rowRuleKeys = new Set([
-          ...rootKeys,
+          ...availableRuleKeys,
           ...candidate.rowFields
             .filter(isRecord)
             .map((field) => field.key)
@@ -305,7 +446,7 @@ export function validateFormSchema(
           `${scope}${key}.`,
           childKeys,
           rowRuleKeys,
-          new Map([...rootSources, ...candidate.rowFields.filter(isRecord).map(
+          new Map([...availableSources, ...candidate.rowFields.filter(isRecord).map(
             (field): [unknown, JsonRecord] => [field.key, field],
           )]),
         );
@@ -328,6 +469,7 @@ export function validateFormSchema(
 export function validateFormWorkflow(
   workflow: unknown,
   schema: unknown,
+  allowedRoles: ReadonlySet<string> = WORKFLOW_ROLE_GROUPS,
 ): string[] {
   if (!isRecord(workflow) || Object.keys(workflow).length === 0) return [];
   const errors: string[] = [];
@@ -353,6 +495,24 @@ export function validateFormWorkflow(
       errors.push(
         `Workflow stage "${String(stage.id ?? "")}" has an invalid system status category.`,
       );
+    if (
+      stage.approverScope !== undefined &&
+      !["any_in_role", "department_head", "specific_user"].includes(
+        String(stage.approverScope),
+      )
+    ) {
+      errors.push(
+        `Workflow stage "${String(stage.label ?? stage.id ?? "")}" has an invalid approver scope.`,
+      );
+    }
+    if (
+      stage.approverScope === "specific_user" &&
+      (typeof stage.assignedUserId !== "string" || !stage.assignedUserId.trim())
+    ) {
+      errors.push(
+        `Workflow stage "${String(stage.label ?? stage.id ?? "")}" requires an assigned user.`,
+      );
+    }
   });
   if (
     typeof workflow.initialStage !== "string" ||
@@ -392,6 +552,10 @@ export function validateFormWorkflow(
     return keys;
   };
   collectNestedKeys(schemaFields).forEach((key) => fieldKeys.add(key));
+  if (isRecord(schema) && Array.isArray(schema.sections))
+    schema.sections.filter(isRecord).forEach((section) => {
+      if (typeof section.id === "string") fieldKeys.add(sectionAccessKey(section.id));
+    });
   stages.forEach((stage) => {
     if (!isRecord(stage.fieldPermissions)) return;
     Object.entries(stage.fieldPermissions).forEach(
@@ -407,7 +571,7 @@ export function validateFormWorkflow(
           return;
         }
         Object.entries(rolePermissions).forEach(([role, permission]) => {
-          if (!WORKFLOW_ROLES.has(role))
+          if (!allowedRoles.has(role))
             errors.push(
               `Stage "${String(stage.label)}" has an unknown field permission role.`,
             );
@@ -430,16 +594,16 @@ export function validateFormWorkflow(
         `Workflow transition ${index + 1} references an unknown stage.`,
       );
     }
-    const roles = Array.isArray(transition.roles)
+    const rawRoles = Array.isArray(transition.roles)
       ? transition.roles
       : typeof transition.role === "string"
         ? [transition.role]
         : [];
+    const roles = transitionRoles(transition);
     if (
       roles.length === 0 ||
-      roles.some(
-        (role) => typeof role !== "string" || !WORKFLOW_ROLES.has(role),
-      )
+      roles.length !== rawRoles.length ||
+      roles.some((role) => !allowedRoles.has(role))
     )
       errors.push(`Workflow transition ${index + 1} must contain valid roles.`);
     if (Array.isArray(transition.requiredFields))
@@ -459,6 +623,35 @@ export function validateFormWorkflow(
     ) {
       errors.push(
         `Transitions to ${String(target.label)} must require a reason.`,
+      );
+    }
+    if (
+      transition.notifyByEmail !== undefined &&
+      typeof transition.notifyByEmail !== "boolean"
+    ) {
+      errors.push(
+        `Workflow transition ${index + 1} notifyByEmail must be a boolean.`,
+      );
+    }
+    if (transition.notifyTargets !== undefined) {
+      if (
+        !Array.isArray(transition.notifyTargets) ||
+        transition.notifyTargets.some(
+          (target) => typeof target !== "string" || !NOTIFY_TARGETS.has(target),
+        )
+      ) {
+        errors.push(
+          `Workflow transition ${index + 1} contains invalid email notification targets.`,
+        );
+      }
+    }
+    if (
+      transition.emailSubjectTemplate !== undefined &&
+      (typeof transition.emailSubjectTemplate !== "string" ||
+        transition.emailSubjectTemplate.length > 250)
+    ) {
+      errors.push(
+        `Workflow transition ${index + 1} emailSubjectTemplate must be at most 250 characters.`,
       );
     }
   });
@@ -524,55 +717,18 @@ type LovLabelResolver = (
   listCode: string,
   itemCode: string,
 ) => Promise<string | null>;
+export type EntityLabelResolverContext = {
+  field: JsonRecord;
+  values: JsonRecord;
+};
 type EntityLabelResolver = (
   entity: string,
   id: string,
+  context?: EntityLabelResolverContext,
 ) => Promise<string | null>;
 
 function isPresent(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
-}
-
-function matchesCondition(condition: JsonRecord, values: JsonRecord): boolean {
-  const actual = values[String(condition.field)];
-  switch (condition.operator) {
-    case "eq":
-      return actual === condition.value;
-    case "neq":
-      return actual !== condition.value;
-    case "in":
-      return Array.isArray(condition.value) && condition.value.includes(actual);
-    case "not_in":
-      return (
-        Array.isArray(condition.value) && !condition.value.includes(actual)
-      );
-    case "exists":
-      return isPresent(actual);
-    default:
-      return false;
-  }
-}
-
-function matchesRule(rule: JsonRecord, values: JsonRecord): boolean {
-  return isRecord(rule.when) && matchesCondition(rule.when, values);
-}
-
-function isNodeVisible(node: JsonRecord, values: JsonRecord): boolean {
-  if (isRecord(node.visibility) && Array.isArray(node.visibility.conditions)) {
-    const config = node.visibility;
-    const conditions = node.visibility.conditions;
-    const match = (condition: unknown) => isRecord(condition) && matchesCondition(condition, values);
-    const matches = conditions.length > 0 &&
-      (config.match === "all" ? conditions.every(match) : conditions.some(match));
-    return config.mode === "show_when" ? matches : !matches;
-  }
-  let visible = true;
-  if (Array.isArray(node.rules)) {
-    node.rules.filter(isRecord).forEach((rule) => {
-      if (matchesRule(rule, values) && typeof rule.show === "boolean") visible = rule.show;
-    });
-  }
-  return visible;
 }
 
 export async function validateFormSubmission(
@@ -581,6 +737,7 @@ export async function validateFormSubmission(
   resolveLovLabel: LovLabelResolver,
   resolveEntityLabel: EntityLabelResolver = async () => null,
   previousData?: JsonRecord,
+  stagePermissions?: StagePermissions,
 ): Promise<FormSubmissionValidation> {
   const errors: string[] = [];
   const labelSnapshots: FormSubmissionValidation["labelSnapshots"] = {};
@@ -594,13 +751,7 @@ export async function validateFormSubmission(
   const rootFields = schema.sections.flatMap((section) =>
     isRecord(section) && Array.isArray(section.fields) ? section.fields : [],
   );
-  const hiddenSectionKeys = new Set(
-    schema.sections.flatMap((section) =>
-      isRecord(section) && Array.isArray(section.fields) && !isNodeVisible(section, payload)
-        ? section.fields.filter(isRecord).map((field) => field.key)
-        : [],
-    ),
-  );
+  const evaluation = evaluateFormState(schema, payload, stagePermissions);
   const validateFields = async (
     fields: unknown[],
     values: JsonRecord,
@@ -631,15 +782,8 @@ export async function validateFormSubmission(
         continue;
       }
 
-      const visible = isNodeVisible(candidate, ruleValues) &&
-        (Boolean(pathPrefix) || !hiddenSectionKeys.has(key));
-      let required = candidate.required === true;
-      if (Array.isArray(candidate.rules)) {
-        candidate.rules.filter(isRecord).forEach((rule) => {
-          if (!matchesRule(rule, ruleValues)) return;
-          if (typeof rule.required === "boolean") required = rule.required;
-        });
-      }
+      const state = evaluation.fields[fieldPath];
+      const { visible, required } = state;
       if (!visible) {
         if (
           Object.prototype.hasOwnProperty.call(values, key) &&
@@ -650,24 +794,34 @@ export async function validateFormSubmission(
           errors.push(`Hidden field "${fieldPath}" cannot be submitted.`);
         continue;
       }
+      if (!state.enabled && candidate.type !== "repeater") {
+        if (Object.hasOwn(values, key) && !isDeepStrictEqual(value,
+          previousValues ? previousValues[key] : candidate.defaultValue))
+          errors.push(`Read-only field "${fieldPath}" cannot be changed.`);
+        if (previousData !== undefined) continue;
+      }
 
       if (candidate.type === "repeater") {
         const rowFields = Array.isArray(candidate.rowFields)
           ? candidate.rowFields
           : [];
         const rows = Array.isArray(value) ? value : [];
+        const baselineRows = previousValues ? previousValues[key] : candidate.defaultValue;
+        const previousRows = Array.isArray(baselineRows) ? baselineRows : [];
+        if (!state.enabled && rows.length !== previousRows.length)
+          errors.push(`Read-only field "${fieldPath}" cannot change row structure.`);
         const minRows =
           typeof candidate.minRows === "number"
             ? candidate.minRows
             : required
               ? 1
               : 0;
-        if (rows.length < minRows)
+        if (state.enabled && rows.length < minRows)
           errors.push(
             `${label} requires at least ${minRows} row${minRows === 1 ? "" : "s"}.`,
           );
         if (
-          typeof candidate.maxRows === "number" &&
+          state.enabled && typeof candidate.maxRows === "number" &&
           rows.length > candidate.maxRows
         )
           errors.push(`${label} allows at most ${candidate.maxRows} rows.`);
@@ -683,16 +837,14 @@ export async function validateFormSubmission(
             rows[index],
             `${fieldPath}[${index}].`,
             { ...ruleValues, ...rows[index] },
-            Array.isArray(previousValues?.[key]) &&
-              isRecord(previousValues[key][index])
-              ? previousValues[key][index]
-              : undefined,
+            isRecord(previousRows[index]) ? previousRows[index] : undefined,
           );
         }
         continue;
       }
 
-      if (required && !isPresent(value)) errors.push(`${label} is required.`);
+      if (required && (!isPresent(value) || (candidate.type === "checkbox" && value === false)))
+        errors.push(`${label} is required.`);
       if (!isPresent(value)) continue;
 
       if (
@@ -713,14 +865,19 @@ export async function validateFormSubmission(
       ) {
         const entity = String(candidate.dataSource.entity ?? "");
         const id = String(value);
-        const entityLabel = await resolveEntityLabel(entity, id);
+        const entityLabel = await resolveEntityLabel(entity, id, {
+          field: candidate,
+          values: ruleValues,
+        });
         if (!entityLabel)
           errors.push(
             `Field "${fieldPath}" has an invalid or unavailable entity.`,
           );
         else labelSnapshots[fieldPath] = { code: id, label: entityLabel };
       } else if (
-        (candidate.type === "select" || candidate.type === "lookup") &&
+        (candidate.type === "select" ||
+          candidate.type === "lookup" ||
+          candidate.type === "radio") &&
         Array.isArray(candidate.options)
       ) {
         const isValid = candidate.options.some(
@@ -728,6 +885,10 @@ export async function validateFormSubmission(
         );
         if (!isValid)
           errors.push(`Field "${fieldPath}" has an invalid option.`);
+      } else if (candidate.type === "signature") {
+        if (typeof value !== "string" || value.length > 100_000) {
+          errors.push(`Field "${fieldPath}" signature is invalid or too large.`);
+        }
       }
     }
   };

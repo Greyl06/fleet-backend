@@ -15,6 +15,7 @@ import {
   formSubmissions,
   formVersions,
   lovLists,
+  roles,
 } from "../db/schema.js";
 import { requirePermission } from "../middleware/auth.js";
 import {
@@ -22,6 +23,8 @@ import {
   validateFormWorkflow,
 } from "../domain/form-definition.js";
 import { restrictedRequesterStages } from "../domain/submission-access.js";
+import { buildAllowedWorkflowRoles } from "../domain/workflow-roles.js";
+import { sectionAccessKey } from "../domain/form-evaluation.js";
 import {
   isRecord,
   parseJson,
@@ -774,6 +777,10 @@ formsDefinitionRouter.post(
       let activeWorkflow = workflow;
       if (isRecord(workflow) && Array.isArray(workflow.stages)) {
         const nextKeys = new Set(schemaFieldKeys(schema));
+        if (isRecord(schema) && Array.isArray(schema.sections))
+          schema.sections.filter(isRecord).forEach((section) => {
+            if (typeof section.id === "string") nextKeys.add(sectionAccessKey(section.id));
+          });
         let workflowUpdated = false;
         const cleanedStages = workflow.stages.map((stage) => {
           if (!isRecord(stage) || !isRecord(stage.fieldPermissions))
@@ -826,12 +833,16 @@ formsDefinitionRouter.post(
         }
       }
 
+      const systemRoleRows = await db.select({ key: roles.key }).from(roles);
+      const allowedWorkflowRoles = buildAllowedWorkflowRoles(
+        systemRoleRows.map((row) => row.key),
+      );
       const validationErrors = [
         ...validateFormSchema(
           schema,
           new Set(availableLists.map((list) => list.code)),
         ),
-        ...validateFormWorkflow(activeWorkflow, schema),
+        ...validateFormWorkflow(activeWorkflow, schema, allowedWorkflowRoles),
       ];
       if (validationErrors.length > 0)
         return res.status(422).json({

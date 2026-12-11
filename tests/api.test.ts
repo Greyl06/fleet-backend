@@ -1324,6 +1324,52 @@ describe("Fleet Backend API Integration Tests", () => {
   });
 
   describe("Versioned Form Definitions", () => {
+    it("enforces section stage ceilings and conditional editability on returned edits", async () => {
+      const key = `engine-${randomUUID()}`;
+      const schema = {
+        key, name: "Engine access", version: 1, status: "draft", sections: [
+          { id: "input", title: "Input", fields: [
+            { id: "locked", key: "locked", type: "checkbox", label: "Locked", section: "input" },
+            { id: "note", key: "note", type: "text", label: "Note", section: "input",
+              editableWhen: { match: "all", conditions: [{ field: "locked", operator: "equals", value: false }] } },
+          ] },
+          { id: "details", title: "Details", fields: [
+            { id: "purpose", key: "purpose", type: "text", label: "Purpose", section: "details", required: true },
+          ] },
+        ],
+      };
+      const permissions = {
+        locked: { department_requester: "edit" }, note: { department_requester: "edit" },
+        purpose: { department_requester: "edit" }, "@section:details": { department_requester: "hidden" },
+      };
+      const workflow = {
+        initialStage: "submitted", stages: [
+          { id: "submitted", label: "Submitted", statusCategory: "in_review", fieldPermissions: permissions },
+          { id: "returned", label: "Returned", statusCategory: "returned", fieldPermissions: permissions },
+        ],
+        transitions: [{ from: "submitted", to: "returned", roles: ["admin"], reasonRequired: true }],
+      };
+      const created = await request(app).post("/api/forms").send({ key, name: schema.name, schema, workflow });
+      expect(created.status).toBe(201);
+      expect((await publishRestrictedFixture(created.body.version.id)).status).toBe(200);
+      const headers = { "x-user-role": "department_requester", "x-user-id": `owner-${key}` };
+      const submitted = await request(app).post(`/api/forms/${key}/submissions`).set(headers)
+        .send({ data: { locked: true } });
+      expect(submitted.status, JSON.stringify(submitted.body)).toBe(201);
+      const path = `/api/forms/submissions/${submitted.body.id}`;
+      expect((await request(app).post(`${path}/transition`).send({ toStage: "returned", comment: "Correct values" })).status).toBe(200);
+      const hidden = await request(app).patch(`${path}/data`).set(headers).send({ data: { purpose: "tamper" } });
+      expect(hidden.status).toBe(403);
+      const disabled = await request(app).patch(`${path}/data`).set(headers).send({ data: { note: "tamper" } });
+      expect(disabled.status).toBe(422);
+      expect(disabled.body.details).toContain('Read-only field "note" cannot be changed.');
+      const allowed = await request(app).patch(`${path}/data`).set(headers)
+        .send({ data: { locked: false, note: "Allowed" } });
+      expect(allowed.status).toBe(200);
+      const detail = await request(app).get(path).set(headers);
+      expect(detail.body.fieldAccess).not.toHaveProperty("purpose");
+      expect(detail.body.data.note).toBe("Allowed");
+    });
     it("rejects requestor-submitted values for fields hidden at the initial stage", async () => {
       const key = `hidden-field-${Date.now()}`;
       const createRes = await request(app)
@@ -2195,6 +2241,11 @@ describe("Fleet Backend API Integration Tests", () => {
                 type: "repeater",
                 label: "Crew",
                 section: "request",
+                defaultValue: [{
+                  name: "Crew member",
+                  vehicleRef: vehicleRes.body.id,
+                  privateNote: "Confidential note",
+                }],
                 rowFields: [
                   {
                     id: "crew-name",
