@@ -160,6 +160,7 @@ export async function authMiddleware(
           "procurement",
           "finance",
           "approver",
+          "executive_approver",
           "department_requester",
           "driver",
           "auditor",
@@ -178,6 +179,8 @@ export async function authMiddleware(
           name:
             (req.headers["x-user-name"] as string | undefined) ?? "Test User",
           role,
+          systemRole:
+            (req.headers["x-user-system-role"] as string | undefined) ?? role,
           department: req.headers["x-user-department"] as string | undefined,
         };
         req.authMethod = "development";

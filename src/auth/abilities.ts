@@ -9,6 +9,7 @@ export type Role =
   | "procurement"
   | "finance"
   | "approver"
+  | "executive_approver"
   | "department_requester"
   | "driver"
   | "auditor"
@@ -41,6 +42,8 @@ export interface AuthUser {
   id: string;
   name: string;
   role: Role;
+  /** Raw role key from the users table (e.g. "fleet_manager"); `role` is its canonical group. */
+  systemRole?: string;
   department?: string;
 }
 
@@ -58,6 +61,9 @@ export function mapInternalRole(role: string): Role | null {
     finance: "finance",
     finance_manager: "finance",
     approver: "approver",
+    executive_approver: "executive_approver",
+    ce: "executive_approver",
+    chief_executive: "executive_approver",
     department_requester: "department_requester",
     driver: "driver",
     auditor: "auditor",
@@ -102,6 +108,7 @@ export function defineAbilityFor(user: AuthUser): AppAbility {
       break;
 
     case "approver":
+    case "executive_approver":
       can("read", "all");
       can("approve", "TSRFRequest");
       can("approve", "RepairWorkOrder");

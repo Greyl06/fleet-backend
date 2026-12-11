@@ -69,6 +69,8 @@ rolesRouter.get("/", async (_req: Request, res: Response) => {
       return {
         ...r,
         permissions: assigned,
+        // Canonical group this role authorizes as (null = cannot sign in).
+        workflowGroup: mapInternalRole(r.key),
       };
     });
 

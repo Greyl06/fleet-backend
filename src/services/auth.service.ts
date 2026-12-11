@@ -39,7 +39,13 @@ export function toAuthUser(user: typeof users.$inferSelect): AuthUser | null {
   if (user.status !== "active") return null;
   const role = mapInternalRole(user.role);
   if (!role) return null;
-  return { id: user.id, name: user.name, role, department: user.department };
+  return {
+    id: user.id,
+    name: user.name,
+    role,
+    systemRole: user.role,
+    department: user.department,
+  };
 }
 
 export async function findActiveUserByEmail(email: string) {

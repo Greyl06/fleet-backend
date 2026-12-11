@@ -3,14 +3,14 @@ import type { Role } from "../auth/abilities.js";
 
 export const defaultLandingPages: Record<Role, string> = {
   admin: "/dashboard", fleet_team: "/fleet", finance: "/procurement", procurement: "/procurement",
-  approver: "/tsrf", department_requester: "/tsrf", driver: "/fleet", auditor: "/reports",
+  approver: "/tsrf", executive_approver: "/tsrf", department_requester: "/tsrf", driver: "/fleet", auditor: "/reports",
 };
 const allRoles = Object.keys(defaultLandingPages) as Role[];
 export const landingPages = [
   { path: "/dashboard", label: "Dashboard", roles: allRoles.filter((role) => role !== "auditor") },
   { path: "/fleet", label: "Fleet & KM Monitoring", roles: ["admin", "fleet_team", "procurement", "driver"] },
   { path: "/driver", label: "Driver Quick Log", roles: ["admin", "driver", "fleet_team"] },
-  { path: "/tsrf", label: "TSRF Logistics", roles: ["admin", "fleet_team", "approver", "department_requester"] },
+  { path: "/tsrf", label: "TSRF Logistics", roles: ["admin", "fleet_team", "approver", "executive_approver", "finance", "department_requester"] },
   { path: "/procurement", label: "PR Gatekeeper", roles: ["admin", "fleet_team", "procurement", "finance"] },
   { path: "/reports", label: "Reports", roles: allRoles.filter((role) => role !== "procurement") },
   { path: "/users", label: "User Management", roles: ["admin"] },

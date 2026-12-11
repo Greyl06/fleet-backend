@@ -44,6 +44,7 @@ const assignableSignupRoles = new Set([
   "procurement_officer",
   "department_requester",
   "approver",
+  "executive_approver",
   "driver",
 ]);
 
