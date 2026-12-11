@@ -24,7 +24,11 @@ function moduleForPath(path: string): string {
   if (path.startsWith("/api/procurement")) return "Purchase Requisition";
   if (path.startsWith("/api/users")) return "User Management";
   if (path.startsWith("/api/roles")) return "Roles";
-  if (path.startsWith("/api/lov") || path.startsWith("/api/reference-data"))
+  if (
+    path.startsWith("/api/lov") ||
+    path.startsWith("/api/reference-data") ||
+    path.startsWith("/api/pins")
+  )
     return "Reference Data";
   return "System";
 }

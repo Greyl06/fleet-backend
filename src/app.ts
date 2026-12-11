@@ -16,6 +16,7 @@ import { reportsRouter } from "./routes/reports.routes.js";
 import { themeRouter } from "./routes/theme.routes.js";
 import { dashboardRouter } from "./routes/dashboard.routes.js";
 import { analyticsRouter } from "./routes/analytics.routes.js";
+import { pinsRouter } from "./routes/pins.routes.js";
 import { authMiddleware } from "./middleware/auth.js";
 import {
   rateLimitApiTraffic,
@@ -106,6 +107,7 @@ app.use("/api/reports", reportsRouter);
 app.use("/api/theme", themeRouter);
 app.use("/api/dashboard", dashboardRouter);
 app.use("/api/analytics", analyticsRouter);
+app.use("/api/pins", pinsRouter);
 
 // Central Error Handler: only typed AppErrors and known client errors expose a
 // message; everything else is logged and returned as a generic 500.

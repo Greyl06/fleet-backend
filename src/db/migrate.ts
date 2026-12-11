@@ -474,6 +474,9 @@ export async function ensureDatabaseAndTables(): Promise<void> {
       SELECT id, 'GVE', 'GVE' FROM lov_lists WHERE code = 'ENTITIES'
       ON CONFLICT (list_id, code) DO NOTHING;
       INSERT INTO lov_items (list_id, code, label)
+      SELECT id, 'GVI', 'GVI' FROM lov_lists WHERE code = 'ENTITIES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label)
       SELECT id, 'HULMA', 'HULMA' FROM lov_lists WHERE code = 'ENTITIES'
       ON CONFLICT (list_id, code) DO NOTHING;
 
@@ -509,6 +512,7 @@ export async function ensureDatabaseAndTables(): Promise<void> {
         ('finance_manager', 'Finance Manager', 'Reviews and approves finance transactions', '#10b981', TRUE),
         ('department_requester', 'Department Requester', 'Submits transportation service requests', '#f97316', TRUE),
         ('approver', 'Approver', 'Reviews and approves assigned requests', '#14b8a6', TRUE),
+        ('executive_approver', 'Chief Executive (CE)', 'Executive review and approval of TSRF and procurement requests', '#ec4899', TRUE),
         ('auditor', 'Auditor', 'Read-only submission reports and organization audit history', '#0d9488', TRUE),
         ('driver', 'Fleet Driver', 'Views assigned trip manifests and records vehicle odometers', '#64748b', TRUE)
       ON CONFLICT (key) DO NOTHING;
@@ -606,6 +610,39 @@ export async function ensureDatabaseAndTables(): Promise<void> {
         'System'
       )
       ON CONFLICT (id) DO NOTHING;
+
+      -- Project PINs & Budget Line Items (BOQ)
+      CREATE TABLE IF NOT EXISTS project_pins (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        pin_number TEXT NOT NULL UNIQUE,
+        project_name TEXT NOT NULL,
+        po_number TEXT NOT NULL DEFAULT '',
+        project_duration TEXT NOT NULL DEFAULT '',
+        total_budget NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS pin_budget_items (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        pin_id UUID NOT NULL REFERENCES project_pins(id) ON DELETE CASCADE,
+        budget_id TEXT NOT NULL,
+        budget_type TEXT NOT NULL,
+        description TEXT NOT NULL,
+        quantity NUMERIC(12, 2) NOT NULL DEFAULT 1.00,
+        uom TEXT NOT NULL DEFAULT '',
+        no_of_days NUMERIC(10, 2) NOT NULL DEFAULT 1.00,
+        unit_cost NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+        total_cost NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+        remarks TEXT NOT NULL DEFAULT '',
+        gl_number TEXT NOT NULL DEFAULT '',
+        gl_category TEXT NOT NULL DEFAULT '',
+        forms TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
     `);
 
     const indexes = [
@@ -629,6 +666,11 @@ export async function ensureDatabaseAndTables(): Promise<void> {
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS repair_work_orders_procurement_created_idx ON repair_work_orders(procurement_fulfillment_status, created_at, id)",
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS tsrf_requests_created_idx ON tsrf_requests(created_at, id)",
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS tsrf_requests_assigned_created_idx ON tsrf_requests(assigned_vehicle_id, created_at DESC, id DESC)",
+      "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS pin_budget_items_pin_budget_id_uq ON pin_budget_items(pin_id, budget_id)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pin_budget_items_pin_id ON pin_budget_items(pin_id)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pin_budget_items_pin_forms ON pin_budget_items(pin_id, forms)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_project_pins_status ON project_pins(status)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_project_pins_created_at ON project_pins(created_at)",
     ];
     for (const statement of indexes) {
       await dbClient.query(statement);

@@ -2,6 +2,7 @@ import {
   pgTable,
   text,
   integer,
+  numeric,
   timestamp,
   boolean,
   uuid,
@@ -715,3 +716,70 @@ export const systemThemes = pgTable("system_themes", {
   updatedBy: text("updated_by"),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
+
+// ----------------------------------------------------
+// Project PINs & Budget Line Items (BOQ - Reference Data Hub)
+// ----------------------------------------------------
+export const projectPins = pgTable(
+  "project_pins",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    pinNumber: text("pin_number").notNull().unique(),
+    projectName: text("project_name").notNull(),
+    poNumber: text("po_number").notNull().default(""),
+    projectDuration: text("project_duration").notNull().default(""),
+    totalBudget: numeric("total_budget", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    status: text("status", { enum: ["active", "inactive"] })
+      .notNull()
+      .default("active"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("idx_project_pins_status").on(table.status),
+    index("idx_project_pins_created_at").on(table.createdAt),
+  ],
+);
+
+export const pinBudgetItems = pgTable(
+  "pin_budget_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    pinId: uuid("pin_id")
+      .notNull()
+      .references(() => projectPins.id, { onDelete: "cascade" }),
+    budgetId: text("budget_id").notNull(),
+    budgetType: text("budget_type").notNull(),
+    description: text("description").notNull(),
+    quantity: numeric("quantity", { precision: 12, scale: 2 })
+      .notNull()
+      .default("1.00"),
+    uom: text("uom").notNull().default(""),
+    noOfDays: numeric("no_of_days", { precision: 10, scale: 2 })
+      .notNull()
+      .default("1.00"),
+    unitCost: numeric("unit_cost", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    totalCost: numeric("total_cost", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    remarks: text("remarks").notNull().default(""),
+    glNumber: text("gl_number").notNull().default(""),
+    glCategory: text("gl_category").notNull().default(""),
+    forms: text("forms").notNull().default(""),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("pin_budget_items_pin_budget_id_uq").on(
+      table.pinId,
+      table.budgetId,
+    ),
+    index("idx_pin_budget_items_pin_id").on(table.pinId),
+    index("idx_pin_budget_items_pin_forms").on(table.pinId, table.forms),
+  ],
+);
