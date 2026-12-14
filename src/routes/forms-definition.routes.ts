@@ -14,11 +14,13 @@ import {
   formDefinitions,
   formSubmissions,
   formVersions,
+  lovItems,
   lovLists,
   roles,
 } from "../db/schema.js";
 import { requirePermission } from "../middleware/auth.js";
 import {
+  DEFAULT_STATUS_CATEGORIES,
   validateFormSchema,
   validateFormWorkflow,
 } from "../domain/form-definition.js";
@@ -727,7 +729,7 @@ formsDefinitionRouter.post(
       if (!definition)
         return res.status(404).json({ error: "Form definition not found" });
       const availableLists = await db
-        .select({ code: lovLists.code })
+        .select({ id: lovLists.id, code: lovLists.code })
         .from(lovLists)
         .where(eq(lovLists.status, "active"));
       const schema = parseJson(draft.schemaJson);
@@ -837,12 +839,44 @@ formsDefinitionRouter.post(
       const allowedWorkflowRoles = buildAllowedWorkflowRoles(
         systemRoleRows.map((row) => row.key),
       );
+      const availableLovCodes = new Set(availableLists.map((list) => list.code));
+      const statusListCode =
+        isRecord(activeWorkflow) &&
+        typeof activeWorkflow.statusListCode === "string" &&
+        activeWorkflow.statusListCode.trim()
+          ? activeWorkflow.statusListCode.trim()
+          : "WORKFLOW_STATUSES";
+      const statusList = availableLists.find(
+        (list) => list.code === statusListCode,
+      );
+      let allowedStatuses: ReadonlySet<string> = new Set();
+      if (statusList) {
+        const statusRows = await db
+          .select({ code: lovItems.code })
+          .from(lovItems)
+          .where(
+            and(
+              eq(lovItems.listId, statusList.id),
+              eq(lovItems.status, "active"),
+            ),
+          );
+        allowedStatuses = new Set(statusRows.map((row) => row.code));
+      }
+      if (
+        statusListCode === "WORKFLOW_STATUSES" &&
+        allowedStatuses.size === 0
+      ) {
+        allowedStatuses = DEFAULT_STATUS_CATEGORIES;
+      }
       const validationErrors = [
-        ...validateFormSchema(
+        ...validateFormSchema(schema, availableLovCodes),
+        ...validateFormWorkflow(
+          activeWorkflow,
           schema,
-          new Set(availableLists.map((list) => list.code)),
+          allowedWorkflowRoles,
+          allowedStatuses,
+          availableLovCodes,
         ),
-        ...validateFormWorkflow(activeWorkflow, schema, allowedWorkflowRoles),
       ];
       if (validationErrors.length > 0)
         return res.status(422).json({

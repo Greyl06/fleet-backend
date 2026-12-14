@@ -157,7 +157,7 @@ export function schemaPaths(schema: unknown): string[] {
       if (
         !record(field) ||
         typeof field.key !== "string" ||
-        field.type === "notice"
+        (field.type === "notice" || field.type === "heading")
       )
         return [];
       const path = prefix ? `${prefix}.${field.key}` : field.key;
@@ -259,7 +259,7 @@ export function submissionVisibility(
         if (
           !record(field) ||
           typeof field.key !== "string" ||
-          field.type === "notice"
+          (field.type === "notice" || field.type === "heading")
         )
           continue;
         const path = prefix ? `${prefix}.${field.key}` : field.key;

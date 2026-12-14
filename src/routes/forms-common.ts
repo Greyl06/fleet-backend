@@ -364,6 +364,7 @@ export async function resolveActiveEntityLabel(
         uom: pinBudgetItems.uom,
         noOfDays: pinBudgetItems.noOfDays,
         totalCost: pinBudgetItems.totalCost,
+        glCategory: pinBudgetItems.glCategory,
         forms: pinBudgetItems.forms,
       })
       .from(pinBudgetItems)
@@ -396,6 +397,29 @@ export async function resolveActiveEntityLabel(
       if (
         row.forms.trim().toUpperCase() !==
         dataSource.filterByForm.trim().toUpperCase()
+      ) {
+        return null;
+      }
+    }
+    if (
+      typeof dataSource?.filterByGlCategory === "string" &&
+      dataSource.filterByGlCategory.trim() !== ""
+    ) {
+      if (
+        row.glCategory.trim().toLowerCase() !==
+        dataSource.filterByGlCategory.trim().toLowerCase()
+      ) {
+        return null;
+      }
+    }
+    if (
+      typeof dataSource?.filterByKeyword === "string" &&
+      dataSource.filterByKeyword.trim() !== ""
+    ) {
+      if (
+        !row.description
+          .toLowerCase()
+          .includes(dataSource.filterByKeyword.trim().toLowerCase())
       ) {
         return null;
       }

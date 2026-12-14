@@ -19,10 +19,11 @@ const FIELD_TYPES = new Set([
   "checkbox",
   "signature",
   "notice",
+  "heading",
   "repeater",
 ]);
 const RULE_OPERATORS = new Set(["eq", "neq", "in", "not_in", "exists", "is_empty", "is_not_empty"]);
-const STATUS_CATEGORIES = new Set([
+export const DEFAULT_STATUS_CATEGORIES: ReadonlySet<string> = new Set([
   "draft",
   "in_review",
   "returned",
@@ -32,6 +33,7 @@ const STATUS_CATEGORIES = new Set([
   "rejected",
   "cancelled",
 ]);
+const STATUS_CATEGORIES = DEFAULT_STATUS_CATEGORIES;
 const NOTIFY_TARGETS = new Set([
   "requestor",
   "department_head",
@@ -137,7 +139,7 @@ export function validateFormSchema(
       }
       const source = sources.get(condition.field);
       if (typeof condition.field !== "string" || !source || excluded.has(condition.field) ||
-        source.type === "notice" || source.type === "repeater")
+        source.type === "notice" || source.type === "heading" || source.type === "repeater")
         errors.push(`${owner} visibility references an unavailable source field.`);
       const operator = normalizeRuleOperator(condition.operator);
       if (typeof operator !== "string" || !RULE_OPERATORS.has(operator))
@@ -219,7 +221,7 @@ export function validateFormSchema(
         typeof rule.when.field !== "string" ||
         !rootKeys.has(rule.when.field) ||
         ownKeys.has(rule.when.field) ||
-        !source || source.type === "notice" || source.type === "repeater"
+        !source || source.type === "notice" || source.type === "heading" || source.type === "repeater"
       ) {
         errors.push(`Section "${title}" rule must reference a field in another section.`);
       }
@@ -294,6 +296,22 @@ export function validateFormSchema(
                 `Field "${label || key}" filterByForm must be a string.`,
               );
             }
+            if (
+              candidate.dataSource.filterByGlCategory !== undefined &&
+              typeof candidate.dataSource.filterByGlCategory !== "string"
+            ) {
+              errors.push(
+                `Field "${label || key}" filterByGlCategory must be a string.`,
+              );
+            }
+            if (
+              candidate.dataSource.filterByKeyword !== undefined &&
+              typeof candidate.dataSource.filterByKeyword !== "string"
+            ) {
+              errors.push(
+                `Field "${label || key}" filterByKeyword must be a string.`,
+              );
+            }
             if (candidate.dataSource.dependsOnField !== undefined) {
               if (
                 typeof candidate.dataSource.dependsOnField !== "string" ||
@@ -305,6 +323,35 @@ export function validateFormSchema(
                   `Field "${label || key}" dependsOnField references an unknown field.`,
                 );
               }
+            }
+            if (candidate.dataSource.costField !== undefined) {
+              const costFieldKey =
+                typeof candidate.dataSource.costField === "string"
+                  ? candidate.dataSource.costField.trim()
+                  : "";
+              const costFieldSource = costFieldKey
+                ? rootSources.get(costFieldKey)
+                : undefined;
+              if (
+                !costFieldKey ||
+                costFieldKey === key ||
+                !costFieldSource ||
+                costFieldSource.type !== "number"
+              ) {
+                errors.push(
+                  `Field "${label || key}" costField must reference a numeric field.`,
+                );
+              }
+            }
+            if (
+              candidate.dataSource.overBudgetPolicy !== undefined &&
+              !["warn", "block"].includes(
+                String(candidate.dataSource.overBudgetPolicy),
+              )
+            ) {
+              errors.push(
+                `Field "${label || key}" overBudgetPolicy must be "warn" or "block".`,
+              );
             }
           }
         } else {
@@ -470,14 +517,32 @@ export function validateFormWorkflow(
   workflow: unknown,
   schema: unknown,
   allowedRoles: ReadonlySet<string> = WORKFLOW_ROLE_GROUPS,
+  allowedStatuses?: ReadonlySet<string>,
+  availableLovCodes?: ReadonlySet<string>,
 ): string[] {
   if (!isRecord(workflow) || Object.keys(workflow).length === 0) return [];
   const errors: string[] = [];
+  if (workflow.statusListCode !== undefined) {
+    if (
+      typeof workflow.statusListCode !== "string" ||
+      !workflow.statusListCode.trim()
+    ) {
+      errors.push("Workflow status reference list code must be a non-empty string.");
+    } else if (
+      availableLovCodes &&
+      !availableLovCodes.has(workflow.statusListCode)
+    ) {
+      errors.push(
+        `Workflow status reference list "${workflow.statusListCode}" does not exist.`,
+      );
+    }
+  }
   if (!Array.isArray(workflow.stages) || workflow.stages.length === 0)
     return ["Workflow must define at least one stage."];
   if (!Array.isArray(workflow.transitions))
     return ["Workflow transitions must be an array."];
 
+  const validStatuses = allowedStatuses ?? STATUS_CATEGORIES;
   const stages = workflow.stages.filter(isRecord);
   const stageIds = new Set<string>();
   stages.forEach((stage) => {
@@ -490,7 +555,8 @@ export function validateFormWorkflow(
       errors.push(`Workflow stage "${String(stage.id ?? "")}" needs a label.`);
     if (
       typeof stage.statusCategory !== "string" ||
-      !STATUS_CATEGORIES.has(stage.statusCategory)
+      !stage.statusCategory.trim() ||
+      !validStatuses.has(stage.statusCategory)
     )
       errors.push(
         `Workflow stage "${String(stage.id ?? "")}" has an invalid system status category.`,
@@ -776,7 +842,7 @@ export async function validateFormSubmission(
       const label = typeof candidate.label === "string" ? candidate.label : key;
       const value = values[key];
       const fieldPath = `${pathPrefix}${key}`;
-      if (candidate.type === "notice") {
+      if (candidate.type === "notice" || candidate.type === "heading") {
         if (Object.prototype.hasOwnProperty.call(values, key))
           errors.push(`Display-only field "${fieldPath}" cannot be submitted.`);
         continue;

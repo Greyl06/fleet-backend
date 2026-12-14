@@ -29,6 +29,10 @@ import {
 } from "../domain/form-evaluation.js";
 import { dispatchWorkflowTransitionEmail } from "../services/workflow-notification.service.js";
 import {
+  PinBudgetPolicyError,
+  syncSubmissionPinCharges,
+} from "../services/pin-budget-charge.service.js";
+import {
   createSubmissionAccessSchemas,
   effectiveReadWorkflow,
   submissionVisibility,
@@ -495,8 +499,8 @@ formsSubmissionRouter.post(
         });
       const initialStatus =
         typeof initialStageConfig?.statusCategory === "string" &&
-        STATUS_CATEGORIES.has(initialStageConfig.statusCategory)
-          ? initialStageConfig.statusCategory
+        initialStageConfig.statusCategory.trim().length > 0
+          ? initialStageConfig.statusCategory.trim()
           : "in_review";
       const sequence = await db.execute(
         sql`SELECT nextval('form_submission_number_seq') AS value`,
@@ -549,6 +553,12 @@ formsSubmissionRouter.post(
           actorRole: req.user?.role ?? "unknown",
           comment: cutoff.reason,
         });
+        await syncSubmissionPinCharges(transaction, {
+          submissionId: submission.id,
+          schema,
+          data: isRecord(data) ? data : {},
+          status: initialStatus,
+        });
         return submission;
       });
 
@@ -589,6 +599,9 @@ formsSubmissionRouter.post(
         labelSnapshots: JSON.parse(created.labelSnapshotsJson),
       });
     } catch (error) {
+      if (error instanceof PinBudgetPolicyError) {
+        return res.status(422).json({ error: error.message });
+      }
       res.status(500).json({ error: "Unable to create form submission" });
     }
   },
@@ -700,6 +713,7 @@ formsSubmissionRouter.post(
       }
 
       const currentData = parseJson(submission.dataJson);
+      const schema = parseJson(version.schemaJson);
       if (Array.isArray(transition.requiredFields)) {
         const missing = transition.requiredFields.filter(
           (field) =>
@@ -716,13 +730,13 @@ formsSubmissionRouter.post(
             fields: missing,
           });
       }
-      const nextStatus = targetStage?.statusCategory;
-      if (
-        typeof nextStatus !== "string" ||
-        !STATUS_CATEGORIES.has(nextStatus)
-      ) {
+      const nextStatus =
+        typeof targetStage?.statusCategory === "string"
+          ? targetStage.statusCategory.trim()
+          : "";
+      if (!nextStatus) {
         return res.status(422).json({
-          error: "Target stage has an invalid system status category",
+          error: "Target stage has an invalid status",
         });
       }
       const reasonRequired =
@@ -811,6 +825,12 @@ formsSubmissionRouter.post(
           actorRole: req.user!.role,
           comment: typeof comment === "string" ? comment.trim() : null,
         });
+        await syncSubmissionPinCharges(transaction, {
+          submissionId: submission.id,
+          schema,
+          data: isRecord(currentData) ? currentData : {},
+          status: nextStatus,
+        });
         return { kind: "success" as const, submission: next };
       });
       if (transitionResult.kind === "validation")
@@ -852,6 +872,9 @@ formsSubmissionRouter.post(
         status: updated.status,
       });
     } catch (error) {
+      if (error instanceof PinBudgetPolicyError) {
+        return res.status(422).json({ error: error.message });
+      }
       res.status(500).json({ error: "Unable to transition form submission" });
     }
   },
@@ -980,6 +1003,12 @@ formsSubmissionRouter.patch(
           actorName: req.user?.name ?? "unknown",
           actorRole: req.user?.role ?? "unknown",
         });
+        await syncSubmissionPinCharges(transaction, {
+          submissionId: submission.id,
+          schema,
+          data: isRecord(nextData) ? nextData : {},
+          status: submission.status,
+        });
         return next;
       });
       if (!updated)
@@ -992,7 +1021,10 @@ formsSubmissionRouter.patch(
         stage: updated.stage,
         status: updated.status,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof PinBudgetPolicyError) {
+        return res.status(422).json({ error: error.message });
+      }
       res.status(500).json({ error: "Unable to update form submission" });
     }
   },
@@ -1139,7 +1171,7 @@ formsSubmissionRouter.get(
           !target ||
           typeof target.id !== "string" ||
           typeof target.statusCategory !== "string" ||
-          !STATUS_CATEGORIES.has(target.statusCategory)
+          !target.statusCategory.trim()
         )
           return [];
         if (strictFieldAccess) {

@@ -259,6 +259,45 @@ describe("validateFormWorkflow", () => {
       "Workflow transition 1 must contain valid roles.",
     ]);
   });
+
+  it("validates custom statusListCode and dynamic allowedStatuses", () => {
+    const customWorkflow = {
+      initialStage: "queued",
+      statusListCode: "CUSTOM_STATUSES",
+      stages: [
+        { id: "queued", label: "Queued", statusCategory: "queued_status" },
+        { id: "done", label: "Done", statusCategory: "done_status" },
+      ],
+      transitions: [
+        { from: "queued", to: "done", roles: ["approver"] },
+      ],
+    };
+
+    expect(
+      validateFormWorkflow(
+        customWorkflow,
+        validSchema,
+        undefined,
+        new Set(["queued_status", "done_status"]),
+        new Set(["CUSTOM_STATUSES"]),
+      ),
+    ).toEqual([]);
+
+    expect(
+      validateFormWorkflow(
+        customWorkflow,
+        validSchema,
+        undefined,
+        new Set(["queued_status"]),
+        new Set(["WORKFLOW_STATUSES"]),
+      ),
+    ).toEqual(
+      expect.arrayContaining([
+        'Workflow status reference list "CUSTOM_STATUSES" does not exist.',
+        'Workflow stage "done" has an invalid system status category.',
+      ]),
+    );
+  });
 });
 
 describe("workflow role matching", () => {
@@ -946,5 +985,68 @@ describe("PIN & PIN budget item entity lookups", () => {
       async () => null
     );
     expect(invalid.errors.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("supports display-only heading fields and rejects submitted values for them", async () => {
+    const schema = {
+      sections: [
+        {
+          id: "plotting",
+          title: "Plotting Details",
+          fields: [
+            {
+              key: "budget_heading",
+              label: "Estimated Budget (as needed)",
+              type: "heading",
+              content: "Fuel and meal estimates",
+            },
+            { key: "diesel", label: "Diesel/Gas", type: "number" },
+          ],
+        },
+      ],
+    };
+
+    expect(validateFormSchema(schema, new Set())).toEqual([]);
+
+    const invalidRefSchema = {
+      sections: [
+        {
+          id: "plotting",
+          title: "Plotting Details",
+          fields: [
+            { key: "budget_heading", label: "Estimated Budget", type: "heading" },
+            {
+              key: "diesel",
+              label: "Diesel/Gas",
+              type: "number",
+              visibility: {
+                mode: "show_when",
+                match: "all",
+                conditions: [{ field: "budget_heading", operator: "exists" }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    expect(validateFormSchema(invalidRefSchema, new Set())).toContain(
+      'Field "Diesel/Gas" visibility references an unavailable source field.',
+    );
+
+    const validSubmission = await validateFormSubmission(
+      schema,
+      { diesel: 1200 },
+      async () => null,
+    );
+    expect(validSubmission.errors).toEqual([]);
+
+    const rejectedSubmission = await validateFormSubmission(
+      schema,
+      { budget_heading: "should-fail", diesel: 1200 },
+      async () => null,
+    );
+    expect(rejectedSubmission.errors).toContain(
+      'Display-only field "budget_heading" cannot be submitted.',
+    );
   });
 });
