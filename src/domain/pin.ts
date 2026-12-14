@@ -72,6 +72,50 @@ export const pinBudgetItemInputSchema = z.object({
 
 export type PinBudgetItemInput = z.infer<typeof pinBudgetItemInputSchema>;
 
+export function normalizePinItemKeyPart(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function buildPinBudgetItemDedupKey(item: {
+  description: string;
+  budgetType: string;
+  forms?: string;
+}): string {
+  return [
+    normalizePinItemKeyPart(item.description),
+    normalizePinItemKeyPart(item.budgetType),
+    normalizePinItemKeyPart(item.forms ?? ""),
+  ].join("|");
+}
+
+export function findDuplicatePinBudgetItem(
+  items: Array<{
+    budgetId: string;
+    description: string;
+    budgetType: string;
+    forms?: string;
+  }>,
+): { firstBudgetId: string; duplicate: { budgetId: string; description: string; budgetType: string; forms?: string } } | null {
+  const seen = new Map<string, string>();
+  for (const item of items) {
+    const key = buildPinBudgetItemDedupKey(item);
+    const existingBudgetId = seen.get(key);
+    if (existingBudgetId !== undefined) {
+      return { firstBudgetId: existingBudgetId, duplicate: item };
+    }
+    seen.set(key, item.budgetId.trim());
+  }
+  return null;
+}
+
+export function formatDuplicatePinItemMessage(
+  item: { description: string; budgetType: string; forms?: string },
+  conflictBudgetId: string,
+): string {
+  const formsSuffix = item.forms?.trim() ? ` (${item.forms.trim()})` : "";
+  return `"${item.description.trim()}" is already added under ${item.budgetType.trim()}${formsSuffix} as ${conflictBudgetId}. Edit ${conflictBudgetId} to update quantity/days, or choose a variation Budget Type.`;
+}
+
 function hasUniqueBudgetIds(items: Array<{ budgetId: string }>): boolean {
   const seen = new Set<string>();
   for (const item of items) {
@@ -81,6 +125,23 @@ function hasUniqueBudgetIds(items: Array<{ budgetId: string }>): boolean {
   }
   return true;
 }
+
+const pinItemsArraySchema = (duplicateIdMessage: string) =>
+  z
+    .array(pinBudgetItemInputSchema)
+    .max(1000, "A PIN cannot have more than 1000 items.")
+    .refine(hasUniqueBudgetIds, {
+      message: duplicateIdMessage,
+    })
+    .superRefine((items, ctx) => {
+      const dup = findDuplicatePinBudgetItem(items);
+      if (dup) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: formatDuplicatePinItemMessage(dup.duplicate, dup.firstBudgetId),
+        });
+      }
+    });
 
 export const createPinSchema = z.object({
   pinNumber: z
@@ -96,14 +157,9 @@ export const createPinSchema = z.object({
   poNumber: z.string().trim().max(120).optional().default(""),
   projectDuration: z.string().trim().max(200).optional().default(""),
   status: z.enum(["active", "inactive"]).optional().default("active"),
-  items: z
-    .array(pinBudgetItemInputSchema)
-    .max(1000, "A PIN cannot have more than 1000 items.")
+  items: pinItemsArraySchema("Duplicate Budget ID found in PIN items.")
     .optional()
-    .default([])
-    .refine(hasUniqueBudgetIds, {
-      message: "Duplicate Budget ID found in PIN items.",
-    }),
+    .default([]),
 });
 
 export const updatePinSchema = z.object({
@@ -122,13 +178,7 @@ export const updatePinSchema = z.object({
   poNumber: z.string().trim().max(120).optional(),
   projectDuration: z.string().trim().max(200).optional(),
   status: z.enum(["active", "inactive"]).optional(),
-  items: z
-    .array(pinBudgetItemInputSchema)
-    .max(1000, "A PIN cannot have more than 1000 items.")
-    .refine(hasUniqueBudgetIds, {
-      message: "Duplicate Budget ID found in PIN items.",
-    })
-    .optional(),
+  items: pinItemsArraySchema("Duplicate Budget ID found in PIN items.").optional(),
 });
 
 export const importPinItemsSchema = z.object({
@@ -138,6 +188,15 @@ export const importPinItemsSchema = z.object({
     .max(1000, "An import cannot exceed 1000 items.")
     .refine(hasUniqueBudgetIds, {
       message: "Duplicate Budget ID found in import.",
+    })
+    .superRefine((items, ctx) => {
+      const dup = findDuplicatePinBudgetItem(items);
+      if (dup) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: formatDuplicatePinItemMessage(dup.duplicate, dup.firstBudgetId),
+        });
+      }
     }),
 });
 

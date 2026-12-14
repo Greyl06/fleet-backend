@@ -1,7 +1,14 @@
 import { Router, Request, Response } from "express";
-import { and, asc, desc, eq, ilike, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { db } from "../db/connection.js";
-import { pinBudgetItems, projectPins } from "../db/schema.js";
+import {
+  formDefinitions,
+  formSubmissions,
+  formVersions,
+  pinBudgetCharges,
+  pinBudgetItems,
+  projectPins,
+} from "../db/schema.js";
 import { requirePermission } from "../middleware/auth.js";
 import {
   NotFoundError,
@@ -9,12 +16,16 @@ import {
   sendError,
 } from "../http/errors.js";
 import {
+  buildPinBudgetItemDedupKey,
   calculateBudgetItemTotal,
   calculatePinTotalBudget,
   createPinSchema,
+  findDuplicatePinBudgetItem,
   formatBudgetAmount,
+  formatDuplicatePinItemMessage,
   importPinItemsSchema,
   pinBudgetItemInputSchema,
+  roundCurrency,
   toNumericString,
   updatePinSchema,
   type PinBudgetItemInput,
@@ -36,7 +47,57 @@ function assertValidUuid(value: string, label: string): string {
 type PinRow = typeof projectPins.$inferSelect;
 type PinItemRow = typeof pinBudgetItems.$inferSelect;
 
-function serializePinItem(item: PinItemRow) {
+interface ItemChargeRollup {
+  pendingCost: number;
+  deductedCost: number;
+}
+
+type DbExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db;
+
+async function loadItemChargeRollups(
+  executor: DbExecutor,
+  pinIds: string[],
+): Promise<Map<string, ItemChargeRollup>> {
+  const map = new Map<string, ItemChargeRollup>();
+  if (pinIds.length === 0) return map;
+
+  const rows = await executor
+    .select({
+      pinBudgetItemId: pinBudgetCharges.pinBudgetItemId,
+      chargeState: pinBudgetCharges.chargeState,
+      total: sql<string>`COALESCE(SUM(${pinBudgetCharges.amount}), 0)`,
+    })
+    .from(pinBudgetCharges)
+    .where(
+      and(
+        inArray(pinBudgetCharges.pinId, pinIds),
+        inArray(pinBudgetCharges.chargeState, ["pending", "deducted"]),
+      ),
+    )
+    .groupBy(pinBudgetCharges.pinBudgetItemId, pinBudgetCharges.chargeState);
+
+  for (const row of rows) {
+    const entry = map.get(row.pinBudgetItemId) ?? {
+      pendingCost: 0,
+      deductedCost: 0,
+    };
+    const amount = roundCurrency(Number(row.total));
+    if (row.chargeState === "pending") {
+      entry.pendingCost = amount;
+    } else if (row.chargeState === "deducted") {
+      entry.deductedCost = amount;
+    }
+    map.set(row.pinBudgetItemId, entry);
+  }
+
+  return map;
+}
+
+function serializePinItem(item: PinItemRow, rollup?: ItemChargeRollup) {
+  const totalCost = Number(item.totalCost);
+  const pendingCost = roundCurrency(rollup?.pendingCost ?? 0);
+  const deductedCost = roundCurrency(rollup?.deductedCost ?? 0);
+  const remainingBudget = roundCurrency(totalCost - deductedCost);
   return {
     id: item.id,
     pinId: item.pinId,
@@ -47,7 +108,10 @@ function serializePinItem(item: PinItemRow) {
     uom: item.uom,
     noOfDays: Number(item.noOfDays),
     unitCost: Number(item.unitCost),
-    totalCost: Number(item.totalCost),
+    totalCost,
+    pendingCost,
+    deductedCost,
+    remainingBudget,
     remarks: item.remarks,
     glNumber: item.glNumber,
     glCategory: item.glCategory,
@@ -58,18 +122,39 @@ function serializePinItem(item: PinItemRow) {
   };
 }
 
-function serializePin(pin: PinRow, items?: PinItemRow[]) {
-  const serializedItems = items ? items.map(serializePinItem) : undefined;
+function serializePin(
+  pin: PinRow,
+  items?: PinItemRow[],
+  rollupsByItemId?: Map<string, ItemChargeRollup>,
+) {
+  const serializedItems = items
+    ? items.map((item) => serializePinItem(item, rollupsByItemId?.get(item.id)))
+    : undefined;
   const tsrfItemCount = items
     ? items.filter((item) => item.forms.trim().toUpperCase() === "TSRF").length
     : 0;
+  const totalBudget = Number(pin.totalBudget);
+  const pendingBudget = serializedItems
+    ? calculatePinTotalBudget(
+        serializedItems.map((item) => ({ totalCost: item.pendingCost })),
+      )
+    : 0;
+  const deductedBudget = serializedItems
+    ? calculatePinTotalBudget(
+        serializedItems.map((item) => ({ totalCost: item.deductedCost })),
+      )
+    : 0;
+  const remainingBudget = roundCurrency(totalBudget - deductedBudget);
   return {
     id: pin.id,
     pinNumber: pin.pinNumber,
     projectName: pin.projectName,
     poNumber: pin.poNumber,
     projectDuration: pin.projectDuration,
-    totalBudget: Number(pin.totalBudget),
+    totalBudget,
+    pendingBudget,
+    deductedBudget,
+    remainingBudget,
     status: pin.status,
     itemCount: items ? items.length : 0,
     tsrfItemCount,
@@ -107,8 +192,6 @@ function toDbItemValues(
     updatedAt: new Date(),
   };
 }
-
-type DbExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db;
 
 async function recalculatePinTotal(
   executor: DbExecutor,
@@ -185,11 +268,12 @@ pinsRouter.get("/", async (req: Request, res: Response) => {
       list.push(item);
       itemsByPin.set(item.pinId, list);
     }
+    const rollups = await loadItemChargeRollups(db, pinIds);
 
     res.json(
       pins.map((pin) => {
         const pinItems = itemsByPin.get(pin.id) ?? [];
-        const base = serializePin(pin, pinItems);
+        const base = serializePin(pin, pinItems, rollups);
         if (!includeItems) {
           const { items: _omit, ...summary } = base;
           return summary;
@@ -237,15 +321,46 @@ pinsRouter.get("/budget-items", async (req: Request, res: Response) => {
       typeof req.query.forms === "string"
         ? req.query.forms.trim().toUpperCase()
         : "";
-    const filtered = formsFilter
-      ? rows.filter(
-          (row) => row.item.forms.trim().toUpperCase() === formsFilter,
-        )
-      : rows;
+    const glCategoryFilter =
+      typeof req.query.glCategory === "string"
+        ? req.query.glCategory.trim().toLowerCase()
+        : "";
+    const keywordFilter =
+      typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+
+    const filtered = rows.filter((row) => {
+      if (
+        formsFilter &&
+        row.item.forms.trim().toUpperCase() !== formsFilter
+      ) {
+        return false;
+      }
+      if (
+        glCategoryFilter &&
+        row.item.glCategory.trim().toLowerCase() !== glCategoryFilter
+      ) {
+        return false;
+      }
+      if (
+        keywordFilter &&
+        !row.item.description.toLowerCase().includes(keywordFilter)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const uniquePinIds = Array.from(
+      new Set(filtered.map((row) => row.item.pinId)),
+    );
+    const rollups = await loadItemChargeRollups(db, uniquePinIds);
 
     res.json(
       filtered.map((row) => {
-        const serialized = serializePinItem(row.item);
+        const serialized = serializePinItem(
+          row.item,
+          rollups.get(row.item.id),
+        );
         return {
           ...serialized,
           pinNumber: row.pinNumber,
@@ -253,9 +368,84 @@ pinsRouter.get("/budget-items", async (req: Request, res: Response) => {
           poNumber: row.poNumber,
           projectDuration: row.projectDuration,
           pinTotalBudget: Number(row.pinTotalBudget),
-          label: `${serialized.budgetId} · ${serialized.description} (${serialized.quantity} ${serialized.uom || "unit"} × ${serialized.noOfDays}d · ₱${formatBudgetAmount(serialized.totalCost)})`,
+          label: `${serialized.budgetId} · ${serialized.description} (${serialized.quantity} ${serialized.uom || "unit"} × ${serialized.noOfDays}d · Rem: ₱${formatBudgetAmount(serialized.remainingBudget)})`,
         };
       }),
+    );
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+pinsRouter.get("/:id/charges", async (req: Request, res: Response) => {
+  try {
+    const pinId = assertValidUuid(String(req.params.id), "PIN ID");
+    const [pin] = await db
+      .select({ id: projectPins.id })
+      .from(projectPins)
+      .where(eq(projectPins.id, pinId));
+    if (!pin) throw new NotFoundError("Project PIN not found.");
+
+    const rows = await db
+      .select({
+        id: pinBudgetCharges.id,
+        submissionId: pinBudgetCharges.submissionId,
+        fieldKey: pinBudgetCharges.fieldKey,
+        pinBudgetItemId: pinBudgetCharges.pinBudgetItemId,
+        amount: pinBudgetCharges.amount,
+        chargeState: pinBudgetCharges.chargeState,
+        overBudgetPolicy: pinBudgetCharges.overBudgetPolicy,
+        createdAt: pinBudgetCharges.createdAt,
+        updatedAt: pinBudgetCharges.updatedAt,
+        budgetId: pinBudgetItems.budgetId,
+        itemDescription: pinBudgetItems.description,
+        submissionNumber: formSubmissions.submissionNumber,
+        submissionStatus: formSubmissions.status,
+        stage: formSubmissions.stage,
+        createdByName: formSubmissions.createdByName,
+        formKey: formDefinitions.key,
+        formName: formDefinitions.name,
+      })
+      .from(pinBudgetCharges)
+      .innerJoin(
+        pinBudgetItems,
+        eq(pinBudgetCharges.pinBudgetItemId, pinBudgetItems.id),
+      )
+      .innerJoin(
+        formSubmissions,
+        eq(pinBudgetCharges.submissionId, formSubmissions.id),
+      )
+      .innerJoin(
+        formVersions,
+        eq(formSubmissions.formVersionId, formVersions.id),
+      )
+      .innerJoin(
+        formDefinitions,
+        eq(formVersions.formDefinitionId, formDefinitions.id),
+      )
+      .where(eq(pinBudgetCharges.pinId, pinId))
+      .orderBy(desc(pinBudgetCharges.updatedAt));
+
+    res.json(
+      rows.map((row) => ({
+        id: row.id,
+        submissionId: row.submissionId,
+        submissionNumber: row.submissionNumber,
+        formKey: row.formKey,
+        formName: row.formName,
+        fieldKey: row.fieldKey,
+        pinBudgetItemId: row.pinBudgetItemId,
+        budgetId: row.budgetId,
+        itemDescription: row.itemDescription,
+        amount: roundCurrency(Number(row.amount)),
+        chargeState: row.chargeState,
+        overBudgetPolicy: row.overBudgetPolicy,
+        submissionStatus: row.submissionStatus,
+        stage: row.stage,
+        createdByName: row.createdByName,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      })),
     );
   } catch (error) {
     sendError(res, error);
@@ -276,8 +466,9 @@ pinsRouter.get("/:id", async (req: Request, res: Response) => {
       .from(pinBudgetItems)
       .where(eq(pinBudgetItems.pinId, pin.id))
       .orderBy(asc(pinBudgetItems.sortOrder), asc(pinBudgetItems.budgetId));
+    const rollups = await loadItemChargeRollups(db, [pin.id]);
 
-    res.json(serializePin(pin, items));
+    res.json(serializePin(pin, items, rollups));
   } catch (error) {
     sendError(res, error);
   }
@@ -366,17 +557,49 @@ pinsRouter.put(
           .returning();
 
         if (payload.items !== undefined) {
-          await tx
-            .delete(pinBudgetItems)
+          const existingRows = await tx
+            .select({
+              id: pinBudgetItems.id,
+              budgetId: pinBudgetItems.budgetId,
+            })
+            .from(pinBudgetItems)
             .where(eq(pinBudgetItems.pinId, pinId));
-          if (payload.items.length > 0) {
+          const existingByBudgetId = new Map(
+            existingRows.map((row) => [
+              row.budgetId.trim().toLowerCase(),
+              row.id,
+            ]),
+          );
+          const keptIds = new Set(
+            payload.items
+              .map((item) =>
+                existingByBudgetId.get(item.budgetId.trim().toLowerCase()),
+              )
+              .filter((id): id is string => Boolean(id)),
+          );
+          const removedIds = existingRows
+            .map((row) => row.id)
+            .filter((id) => !keptIds.has(id));
+
+          if (removedIds.length > 0) {
             await tx
-              .insert(pinBudgetItems)
-              .values(
-                payload.items.map((item, index) =>
-                  toDbItemValues(pinId, item, index),
-                ),
-              );
+              .delete(pinBudgetItems)
+              .where(inArray(pinBudgetItems.id, removedIds));
+          }
+
+          for (const [index, item] of payload.items.entries()) {
+            const values = toDbItemValues(pinId, item, index);
+            const existingId = existingByBudgetId.get(
+              item.budgetId.trim().toLowerCase(),
+            );
+            if (existingId) {
+              await tx
+                .update(pinBudgetItems)
+                .set(values)
+                .where(eq(pinBudgetItems.id, existingId));
+            } else {
+              await tx.insert(pinBudgetItems).values(values);
+            }
           }
         }
 
@@ -386,10 +609,12 @@ pinsRouter.put(
           .from(pinBudgetItems)
           .where(eq(pinBudgetItems.pinId, pinId))
           .orderBy(asc(pinBudgetItems.sortOrder), asc(pinBudgetItems.budgetId));
+        const rollups = await loadItemChargeRollups(tx, [pinId]);
 
         return serializePin(
           { ...pin, totalBudget: toNumericString(totalBudget) },
           items,
+          rollups,
         );
       });
 
@@ -430,7 +655,8 @@ pinsRouter.delete(
         .from(pinBudgetItems)
         .where(eq(pinBudgetItems.pinId, updated.id))
         .orderBy(asc(pinBudgetItems.sortOrder), asc(pinBudgetItems.budgetId));
-      res.json(serializePin(updated, items));
+      const rollups = await loadItemChargeRollups(db, [updated.id]);
+      res.json(serializePin(updated, items, rollups));
     } catch (error) {
       sendError(res, error);
     }
@@ -453,9 +679,35 @@ pinsRouter.post(
         if (!pin) throw new NotFoundError("Project PIN not found.");
 
         const existingItems = await tx
-          .select({ sortOrder: pinBudgetItems.sortOrder })
+          .select({
+            budgetId: pinBudgetItems.budgetId,
+            budgetType: pinBudgetItems.budgetType,
+            description: pinBudgetItems.description,
+            forms: pinBudgetItems.forms,
+            sortOrder: pinBudgetItems.sortOrder,
+          })
           .from(pinBudgetItems)
           .where(eq(pinBudgetItems.pinId, pinId));
+        if (
+          existingItems.some(
+            (row) =>
+              row.budgetId.trim().toLowerCase() ===
+              input.budgetId.trim().toLowerCase(),
+          )
+        ) {
+          throw new ValidationError(
+            `Budget ID "${input.budgetId.trim()}" is already added to this PIN.`,
+          );
+        }
+        const incomingKey = buildPinBudgetItemDedupKey(input);
+        const dupExisting = existingItems.find(
+          (row) => buildPinBudgetItemDedupKey(row) === incomingKey,
+        );
+        if (dupExisting) {
+          throw new ValidationError(
+            formatDuplicatePinItemMessage(input, dupExisting.budgetId),
+          );
+        }
         const nextSortOrder =
           existingItems.reduce(
             (max, item) => Math.max(max, item.sortOrder),
@@ -502,6 +754,38 @@ pinsRouter.put(
           );
         if (!existing) throw new NotFoundError("PIN budget item not found.");
 
+        const siblingItems = await tx
+          .select({
+            id: pinBudgetItems.id,
+            budgetId: pinBudgetItems.budgetId,
+            budgetType: pinBudgetItems.budgetType,
+            description: pinBudgetItems.description,
+            forms: pinBudgetItems.forms,
+          })
+          .from(pinBudgetItems)
+          .where(eq(pinBudgetItems.pinId, pinId));
+        const others = siblingItems.filter((row) => row.id !== itemId);
+        if (
+          others.some(
+            (row) =>
+              row.budgetId.trim().toLowerCase() ===
+              input.budgetId.trim().toLowerCase(),
+          )
+        ) {
+          throw new ValidationError(
+            `Budget ID "${input.budgetId.trim()}" is already added to this PIN.`,
+          );
+        }
+        const incomingKey = buildPinBudgetItemDedupKey(input);
+        const dupOther = others.find(
+          (row) => buildPinBudgetItemDedupKey(row) === incomingKey,
+        );
+        if (dupOther) {
+          throw new ValidationError(
+            formatDuplicatePinItemMessage(input, dupOther.budgetId),
+          );
+        }
+
         const values = toDbItemValues(pinId, input, existing.sortOrder);
         const [updated] = await tx
           .update(pinBudgetItems)
@@ -515,7 +799,11 @@ pinsRouter.put(
           .returning();
 
         const totalBudget = await recalculatePinTotal(tx, pinId);
-        return { item: serializePinItem(updated), totalBudget };
+        const rollups = await loadItemChargeRollups(tx, [pinId]);
+        return {
+          item: serializePinItem(updated, rollups.get(updated.id)),
+          totalBudget,
+        };
       });
 
       res.json(result);
@@ -575,9 +863,38 @@ pinsRouter.post(
         if (!pin) throw new NotFoundError("Project PIN not found.");
 
         const existingItems = await tx
-          .select({ sortOrder: pinBudgetItems.sortOrder })
+          .select({
+            budgetId: pinBudgetItems.budgetId,
+            budgetType: pinBudgetItems.budgetType,
+            description: pinBudgetItems.description,
+            forms: pinBudgetItems.forms,
+            sortOrder: pinBudgetItems.sortOrder,
+          })
           .from(pinBudgetItems)
           .where(eq(pinBudgetItems.pinId, pinId));
+
+        const mergedByBudgetId = new Map<
+          string,
+          { budgetId: string; budgetType: string; description: string; forms?: string }
+        >();
+        for (const row of existingItems) {
+          mergedByBudgetId.set(row.budgetId.trim().toLowerCase(), row);
+        }
+        for (const row of payload.items) {
+          mergedByBudgetId.set(row.budgetId.trim().toLowerCase(), row);
+        }
+        const mergedDup = findDuplicatePinBudgetItem(
+          Array.from(mergedByBudgetId.values()),
+        );
+        if (mergedDup) {
+          throw new ValidationError(
+            formatDuplicatePinItemMessage(
+              mergedDup.duplicate,
+              mergedDup.firstBudgetId,
+            ),
+          );
+        }
+
         let nextSortOrder =
           existingItems.reduce(
             (max, item) => Math.max(max, item.sortOrder),
@@ -614,10 +931,13 @@ pinsRouter.post(
           .from(pinBudgetItems)
           .where(eq(pinBudgetItems.pinId, pinId))
           .orderBy(asc(pinBudgetItems.sortOrder), asc(pinBudgetItems.budgetId));
+        const rollups = await loadItemChargeRollups(tx, [pinId]);
 
         return {
           imported: payload.items.length,
-          items: allItems.map(serializePinItem),
+          items: allItems.map((row) =>
+            serializePinItem(row, rollups.get(row.id)),
+          ),
           totalBudget,
         };
       });

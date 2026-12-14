@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractSchemaPinBudgetBindings,
+  resolvePinChargeAmount,
+  resolvePinChargeState,
+} from "../src/services/pin-budget-charge.service.js";
+import {
   calculateBudgetItemTotal,
   calculatePinTotalBudget,
   createPinSchema,
@@ -23,6 +28,45 @@ describe("PIN budget calculations", () => {
       { totalCost: 0.2 },
     ]);
     expect(total).toBe(215390.78);
+  });
+});
+
+describe("PIN budget charge rules", () => {
+  it("deducts only on approved/completed", () => {
+    expect(resolvePinChargeState("approved")).toBe("deducted");
+    expect(resolvePinChargeState("Completed")).toBe("deducted");
+    expect(resolvePinChargeState("in_progress")).toBe("pending");
+    expect(resolvePinChargeState("in_review")).toBe("pending");
+    expect(resolvePinChargeState("returned")).toBe("pending");
+    expect(resolvePinChargeState("rejected")).toBe("released");
+    expect(resolvePinChargeState("cancelled")).toBe("released");
+  });
+
+  it("uses cost field when numeric, else item unit cost", () => {
+    expect(resolvePinChargeAmount({ costField: "cost" }, { cost: 1200.5 }, 99)).toBe(1200.5);
+    expect(resolvePinChargeAmount({ costField: "cost" }, {}, 99)).toBe(99);
+    expect(resolvePinChargeAmount({}, { cost: 5 }, 42)).toBe(42);
+  });
+
+  it("extracts bindings with defaults", () => {
+    const bindings = extractSchemaPinBudgetBindings({
+      sections: [
+        {
+          fields: [
+            {
+              key: "item",
+              label: "Item",
+              type: "entity_lookup",
+              dataSource: { kind: "entity", entity: "pin_budget_items", costField: "cost", overBudgetPolicy: "block" },
+            },
+            { key: "x", type: "entity_lookup", dataSource: { kind: "entity", entity: "pin_budget_items" } },
+          ],
+        },
+      ],
+    });
+    expect(bindings).toHaveLength(2);
+    expect(bindings[0]).toMatchObject({ fieldKey: "item", costField: "cost", overBudgetPolicy: "block" });
+    expect(bindings[1].overBudgetPolicy).toBe("warn");
   });
 });
 
@@ -106,6 +150,77 @@ describe("PIN validation schemas", () => {
       ],
     });
     expect(duplicateIds.success).toBe(false);
+  });
+
+  it("blocks duplicate (description, budgetType, forms) on a PIN while allowing variation budget types and distinct forms", () => {
+    const duplicateSameTypeAndForm = createPinSchema.safeParse({
+      pinNumber: "PIN-DUP-01",
+      projectName: "Duplicate Check",
+      items: [
+        {
+          budgetId: "BUDGET01",
+          budgetType: "Initial Budget",
+          description: "Fuel Allowance",
+          quantity: 1,
+          uom: "lot",
+          noOfDays: 1,
+          unitCost: 2000,
+          forms: "TSRF",
+        },
+        {
+          budgetId: "BUDGET02",
+          budgetType: "  initial   budget ",
+          description: " fuel   allowance ",
+          quantity: 1,
+          uom: "lot",
+          noOfDays: 1,
+          unitCost: 2000,
+          forms: "tsrf",
+        },
+      ],
+    });
+    expect(duplicateSameTypeAndForm.success).toBe(false);
+    if (!duplicateSameTypeAndForm.success) {
+      expect(duplicateSameTypeAndForm.error.issues[0]?.message).toContain("BUDGET01");
+    }
+
+    const allowedVariationsAndForms = createPinSchema.safeParse({
+      pinNumber: "PIN-VAR-01",
+      projectName: "Variation Check",
+      items: [
+        {
+          budgetId: "BUDGET01",
+          budgetType: "Initial Budget",
+          description: "Fuel Allowance",
+          quantity: 1,
+          uom: "lot",
+          noOfDays: 1,
+          unitCost: 2000,
+          forms: "TSRF",
+        },
+        {
+          budgetId: "VAR01",
+          budgetType: "Budget Addition",
+          description: "Fuel Allowance",
+          quantity: 1,
+          uom: "lot",
+          noOfDays: 1,
+          unitCost: 1500,
+          forms: "TSRF",
+        },
+        {
+          budgetId: "BUDGET02",
+          budgetType: "Initial Budget",
+          description: "Fuel Allowance",
+          quantity: 1,
+          uom: "lot",
+          noOfDays: 1,
+          unitCost: 1000,
+          forms: "RFCA",
+        },
+      ],
+    });
+    expect(allowedVariationsAndForms.success).toBe(true);
   });
 });
 
