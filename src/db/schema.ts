@@ -530,6 +530,7 @@ export const lovLists = pgTable("lov_lists", {
   status: text("status", { enum: ["active", "archived"] })
     .notNull()
     .default("active"),
+  source: text("source").notNull().default("manual"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -571,6 +572,8 @@ export const lovItems = pgTable(
     approvalUserId: uuid("approval_user_id").references(() => users.id, {
       onDelete: "set null",
     }),
+    externalId: text("external_id"),
+    source: text("source").notNull().default("manual"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
@@ -643,18 +646,7 @@ export const formSubmissions = pgTable(
     formVersionId: uuid("form_version_id")
       .notNull()
       .references(() => formVersions.id),
-    status: text("status", {
-      enum: [
-        "draft",
-        "in_review",
-        "returned",
-        "approved",
-        "in_progress",
-        "completed",
-        "rejected",
-        "cancelled",
-      ],
-    })
+    status: text("status")
       .notNull()
       .default("in_review"),
     stage: text("stage").notNull(),
@@ -781,5 +773,51 @@ export const pinBudgetItems = pgTable(
     ),
     index("idx_pin_budget_items_pin_id").on(table.pinId),
     index("idx_pin_budget_items_pin_forms").on(table.pinId, table.forms),
+  ],
+);
+
+export const pinBudgetCharges = pgTable(
+  "pin_budget_charges",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    submissionId: uuid("submission_id")
+      .notNull()
+      .references(() => formSubmissions.id, { onDelete: "cascade" }),
+    fieldKey: text("field_key").notNull(),
+    pinId: uuid("pin_id")
+      .notNull()
+      .references(() => projectPins.id, { onDelete: "cascade" }),
+    pinBudgetItemId: uuid("pin_budget_item_id")
+      .notNull()
+      .references(() => pinBudgetItems.id, { onDelete: "cascade" }),
+    amount: numeric("amount", { precision: 15, scale: 2 })
+      .notNull()
+      .default("0.00"),
+    chargeState: text("charge_state", {
+      enum: ["pending", "deducted", "released"],
+    })
+      .notNull()
+      .default("pending"),
+    overBudgetPolicy: text("over_budget_policy", {
+      enum: ["warn", "block"],
+    })
+      .notNull()
+      .default("warn"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("pin_budget_charges_submission_field_uq").on(
+      table.submissionId,
+      table.fieldKey,
+    ),
+    index("idx_pin_budget_charges_pin_state").on(
+      table.pinId,
+      table.chargeState,
+    ),
+    index("idx_pin_budget_charges_item_state").on(
+      table.pinBudgetItemId,
+      table.chargeState,
+    ),
   ],
 );

@@ -368,6 +368,12 @@ export async function ensureDatabaseAndTables(): Promise<void> {
         UNIQUE (list_id, code)
       );
       ALTER TABLE lov_items ADD COLUMN IF NOT EXISTS approval_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE lov_lists ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual';
+      ALTER TABLE lov_items ADD COLUMN IF NOT EXISTS external_id TEXT;
+      ALTER TABLE lov_items ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_lov_items_list_external_id
+        ON lov_items(list_id, external_id)
+        WHERE external_id IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS form_definitions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -467,7 +473,13 @@ export async function ensureDatabaseAndTables(): Promise<void> {
         ('VEHICLE_TYPES', 'Vehicle Types', 'Fleet vehicle categories and types', TRUE),
         ('MAINTENANCE_CATEGORIES', 'Maintenance', 'Maintenance service categories', TRUE),
         ('VENDORS', 'Vendors', 'Service providers and repair shops', TRUE),
-        ('ENTITIES', 'Entities', 'Organization entities for TSRF letterheads', TRUE)
+        ('ENTITIES', 'Entities', 'Organization entities for TSRF letterheads', TRUE),
+        ('WORKFLOW_STATUSES', 'Workflow Statuses', 'Statuses shown to users across workflow stages', TRUE),
+        ('BUDGET_TYPES', 'Budget Types', 'Budget classification types for Project PIN line items', TRUE),
+        ('UOM', 'Units of Measure', 'Units of measure for Project PIN budget items', TRUE),
+        ('BUDGET_FORMS', 'Budget Forms', 'Form codes linked to Project PIN budget items', TRUE),
+        ('GL_ACCOUNTS', 'GL Accounts', 'General Ledger numbers and categories for Project PIN budgets', TRUE),
+        ('LINE_ITEMS', 'Line Items', 'Reusable combined line item templates for Project PINs', TRUE)
       ON CONFLICT (code) DO NOTHING;
 
       INSERT INTO lov_items (list_id, code, label)
@@ -478,6 +490,144 @@ export async function ensureDatabaseAndTables(): Promise<void> {
       ON CONFLICT (list_id, code) DO NOTHING;
       INSERT INTO lov_items (list_id, code, label)
       SELECT id, 'HULMA', 'HULMA' FROM lov_lists WHERE code = 'ENTITIES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      INSERT INTO lov_attributes (list_id, key, label, type, required, sort_order, options_json)
+      SELECT id, 'color', 'Badge Color', 'select', FALSE, 0, '["slate","blue","amber","emerald","violet","green","red","zinc","orange","purple","rose","teal","indigo"]' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, key) DO NOTHING;
+
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'draft', 'Draft', 0, '{"color":"slate"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'in_review', 'In Review', 1, '{"color":"blue"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'returned', 'Returned', 2, '{"color":"amber"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'approved', 'Approved', 3, '{"color":"emerald"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'in_progress', 'In Progress', 4, '{"color":"violet"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'completed', 'Completed', 5, '{"color":"green"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'rejected', 'Rejected', 6, '{"color":"red"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'cancelled', 'Cancelled', 7, '{"color":"zinc"}' FROM lov_lists WHERE code = 'WORKFLOW_STATUSES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      -- Seed PIN Budget Types
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'INITIAL_BUDGET', 'Initial Budget', 0 FROM lov_lists WHERE code = 'BUDGET_TYPES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'BUDGET_ADDITION', 'Budget Addition', 1 FROM lov_lists WHERE code = 'BUDGET_TYPES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'COST_REALLOCATION', 'Cost Reallocation', 2 FROM lov_lists WHERE code = 'BUDGET_TYPES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'SCOPE_CHANGE', 'Scope Change', 3 FROM lov_lists WHERE code = 'BUDGET_TYPES'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      -- Seed Units of Measure
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'unit', 'unit', 0 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'pax', 'pax', 1 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'lot', 'lot', 2 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'pc', 'pc', 3 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'gal', 'gal', 4 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'meter', 'meter', 5 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'set', 'set', 6 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'trip', 'trip', 7 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'day', 'day', 8 FROM lov_lists WHERE code = 'UOM'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      -- Seed Budget Forms
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'TSRF', 'TSRF', 0 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'MRF', 'MRF', 1 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'RFCA', 'RFCA', 2 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'ADMN', 'ADMN', 3 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'PR/MWF', 'PR/MWF', 4 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'PR', 'PR', 5 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, 'TAF', 'TAF', 6 FROM lov_lists WHERE code = 'BUDGET_FORMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      -- Seed GL Accounts (code = GL Number, label = GL Category)
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '501010', 'Salaries and Wages', 0 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '502010', 'Utilities', 1 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '503010', 'Miscellaneous', 2 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '504010', 'Rentals', 3 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '505010', 'Supplies & Materials', 4 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '506010', 'Local Warehouses & Other Related Exp', 5 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '507010', 'Meals', 6 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '508010', 'Transportation/Travel/Delivery Expense', 7 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '509010', 'Production Materials', 8 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order)
+      SELECT id, '510010', 'Subcon Services', 9 FROM lov_lists WHERE code = 'GL_ACCOUNTS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+
+      -- Seed Line Items (Reusable combined line item templates for Project PINs)
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'VEHICLE_COMMUTER_VAN', 'Vehicle - Commuter Van', 0, '{"budget_type":"Initial Budget","uom":"unit","unit_cost":3500,"gl_number":"504010","gl_category":"Rentals","forms":"TSRF","remarks":""}' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'FUEL_ALLOWANCE', 'Fuel Allowance', 1, '{"budget_type":"Initial Budget","uom":"lot","unit_cost":2000,"gl_number":"508010","gl_category":"Transportation/Travel/Delivery Expense","forms":"TSRF","remarks":""}' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, code) DO NOTHING;
+      INSERT INTO lov_items (list_id, code, label, sort_order, attrs_json)
+      SELECT id, 'DRIVER_MEAL_ALLOWANCE', 'Driver Meal Allowance', 2, '{"budget_type":"Initial Budget","uom":"pax","unit_cost":350,"gl_number":"507010","gl_category":"Meals","forms":"RFCA","remarks":""}' FROM lov_lists WHERE code = 'LINE_ITEMS'
       ON CONFLICT (list_id, code) DO NOTHING;
 
       INSERT INTO lov_attributes (list_id, key, label, type, required, sort_order, options_json)
@@ -500,6 +650,29 @@ export async function ensureDatabaseAndTables(): Promise<void> {
       ON CONFLICT (list_id, key) DO NOTHING;
       INSERT INTO lov_attributes (list_id, key, label, type, required, sort_order, options_json)
       SELECT id, 'specialization', 'Specialization', 'text', FALSE, 2, '[]' FROM lov_lists WHERE code = 'VENDORS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+
+      -- Line Items attributes
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'budget_type', 'Budget Type', 'text', FALSE, TRUE, 0, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'uom', 'UOM', 'text', FALSE, TRUE, 1, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'unit_cost', 'Default Unit Cost', 'number', FALSE, TRUE, 2, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'gl_number', 'GL Number', 'text', FALSE, TRUE, 3, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'gl_category', 'GL Category', 'text', FALSE, TRUE, 4, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'forms', 'FORMS', 'text', FALSE, TRUE, 5, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
+      ON CONFLICT (list_id, key) DO NOTHING;
+      INSERT INTO lov_attributes (list_id, key, label, type, required, show_in_grid, sort_order, options_json)
+      SELECT id, 'remarks', 'Remarks', 'text', FALSE, FALSE, 6, '[]' FROM lov_lists WHERE code = 'LINE_ITEMS'
       ON CONFLICT (list_id, key) DO NOTHING;
 
       -- Seed Default Roles
@@ -643,6 +816,20 @@ export async function ensureDatabaseAndTables(): Promise<void> {
         created_at TIMESTAMP NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS pin_budget_charges (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        submission_id UUID NOT NULL REFERENCES form_submissions(id) ON DELETE CASCADE,
+        field_key TEXT NOT NULL,
+        pin_id UUID NOT NULL REFERENCES project_pins(id) ON DELETE CASCADE,
+        pin_budget_item_id UUID NOT NULL REFERENCES pin_budget_items(id) ON DELETE CASCADE,
+        amount NUMERIC(15, 2) NOT NULL DEFAULT 0.00,
+        charge_state TEXT NOT NULL DEFAULT 'pending',
+        over_budget_policy TEXT NOT NULL DEFAULT 'warn',
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        UNIQUE (submission_id, field_key)
+      );
     `);
 
     const indexes = [
@@ -671,6 +858,9 @@ export async function ensureDatabaseAndTables(): Promise<void> {
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pin_budget_items_pin_forms ON pin_budget_items(pin_id, forms)",
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_project_pins_status ON project_pins(status)",
       "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_project_pins_created_at ON project_pins(created_at)",
+      "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS pin_budget_charges_submission_field_uq ON pin_budget_charges(submission_id, field_key)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pin_budget_charges_pin_state ON pin_budget_charges(pin_id, charge_state)",
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pin_budget_charges_item_state ON pin_budget_charges(pin_budget_item_id, charge_state)",
     ];
     for (const statement of indexes) {
       await dbClient.query(statement);
