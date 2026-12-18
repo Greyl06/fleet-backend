@@ -851,6 +851,42 @@ describe("PIN & PIN budget item entity lookups", () => {
     expect(errors).toEqual([]);
   });
 
+  it("accepts and validates form layout templates, step groups, and line-item display", () => {
+    const valid = {
+      layout: { mode: "wizard", showReviewStep: true, showProgress: false },
+      sections: [
+        {
+          id: "trip",
+          title: "Trip",
+          step: "Trip Details",
+          fields: [
+            {
+              key: "stops",
+              label: "Stops",
+              type: "repeater",
+              repeaterDisplay: "table",
+              rowFields: [{ key: "location", label: "Location", type: "text" }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(validateFormSchema(valid, new Set())).toEqual([]);
+
+    const invalid = structuredClone(valid) as Record<string, any>;
+    invalid.layout = { mode: "carousel" };
+    invalid.sections[0].step = "x".repeat(61);
+    invalid.sections[0].fields[0].repeaterDisplay = "grid";
+    const errors = validateFormSchema(invalid, new Set());
+    expect(errors).toEqual(
+      expect.arrayContaining([
+        "Form layout has an invalid template.",
+        'Section "Trip" step name must be at most 60 characters.',
+        'Field "Stops" has an invalid line-item display.',
+      ]),
+    );
+  });
+
   it("rejects invalid calculation, autoFillFrom, and section columnSpan configurations", () => {
     const schema = {
       sections: [

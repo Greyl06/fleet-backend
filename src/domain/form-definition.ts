@@ -92,6 +92,17 @@ export function validateFormSchema(
     errors.push("Add at least one section before publishing.");
     return errors;
   }
+  if (schema.layout !== undefined) {
+    const layout = schema.layout;
+    if (
+      !isRecord(layout) ||
+      !["single_page", "wizard", "tabs", "accordion"].includes(String(layout.mode)) ||
+      (layout.showReviewStep !== undefined && typeof layout.showReviewStep !== "boolean") ||
+      (layout.showProgress !== undefined && typeof layout.showProgress !== "boolean")
+    ) {
+      errors.push("Form layout has an invalid template.");
+    }
+  }
 
   const rootFields = schema.sections.flatMap((section) =>
     isRecord(section) && Array.isArray(section.fields) ? section.fields : [],
@@ -199,6 +210,12 @@ export function validateFormSchema(
       (typeof section.badgeText !== "string" || section.badgeText.length > 120)
     ) {
       errors.push(`Section "${title}" badge text must be at most 120 characters.`);
+    }
+    if (
+      section.step !== undefined &&
+      (typeof section.step !== "string" || section.step.length > 60)
+    ) {
+      errors.push(`Section "${title}" step name must be at most 60 characters.`);
     }
     validateVisibility(section, `Section "${title}"`, rootSources,
       new Set(section.fields.filter(isRecord).map((field) => field.key)));
@@ -357,6 +374,13 @@ export function validateFormSchema(
         } else {
           errors.push(`Field "${label || key}" has an invalid data source.`);
         }
+      }
+
+      if (
+        candidate.repeaterDisplay !== undefined &&
+        !["table", "cards"].includes(String(candidate.repeaterDisplay))
+      ) {
+        errors.push(`Field "${label || key}" has an invalid line-item display.`);
       }
 
       if (candidate.type === "radio") {
