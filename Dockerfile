@@ -53,6 +53,9 @@ COPY --from=builder /app/dist ./dist
 # Copy package manifests for metadata
 COPY package*.json ./
 
+# Run as the image's unprivileged user; the app only needs to read /app.
+USER node
+
 EXPOSE 3001
 
 HEALTHCHECK --interval=15s --timeout=3s --retries=3 \

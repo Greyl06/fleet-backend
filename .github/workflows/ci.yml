@@ -50,6 +50,6 @@ jobs:
       - name: Vitest Unit & Integration Tests
         env:
           DATABASE_URL: postgresql://fleet:fleetpassword@localhost:5432/FleetDB
-          ALLOW_DEV_HEADER_AUTH: "true"
+          ALLOW_DEV_AUTH_HEADERS: "true"
           JWT_SECRET: "ci-test-jwt-secret-key-32-chars-long!"
         run: npm test

@@ -35,6 +35,8 @@ import {
 
 export const app = express();
 app.disable("x-powered-by");
+// req.ip feeds the login rate limiter and audit attribution; see config.trustProxy.
+app.set("trust proxy", config.trustProxy);
 
 // JSON-only API: nothing it serves should execute scripts, be framed, or be
 // sniffed into another content type.

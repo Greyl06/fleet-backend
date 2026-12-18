@@ -25,6 +25,29 @@ describe("Dashboard Stats API (/api/dashboard/stats)", () => {
     expect(Array.isArray(res.body.recentActivity)).toBe(true);
   });
 
+  it("withholds sections the caller cannot read instead of leaking them", async () => {
+    const res = await request(app)
+      .get("/api/dashboard/stats")
+      .set("x-user-role", "driver");
+
+    expect(res.status).toBe(200);
+    expect(typeof res.body.totalVehicles).toBe("number");
+    expect(typeof res.body.openTsrfCount).toBe("number");
+    expect(res.body.pendingPrs).toBeNull();
+    expect(res.body.pendingPrTotalValue).toBeNull();
+    expect(res.body.recentActivity).toBeNull();
+  });
+
+  it("does not expose the audit feed to roles with broad read access", async () => {
+    const res = await request(app)
+      .get("/api/dashboard/stats")
+      .set("x-user-role", "finance");
+
+    expect(res.status).toBe(200);
+    expect(typeof res.body.pendingPrTotalValue).toBe("number");
+    expect(res.body.recentActivity).toBeNull();
+  });
+
   it("updates activeVehicles count when a new vehicle is registered", async () => {
     const initialRes = await request(app)
       .get("/api/dashboard/stats")
