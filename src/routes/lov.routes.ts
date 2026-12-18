@@ -193,6 +193,28 @@ async function validateApprovalUser(
   return user.id;
 }
 
+// Everything the app needs at sign-in in three queries, instead of one request for the lists
+// plus two per list. Same shapes and access as the per-list GET endpoints.
+lovRouter.get("/snapshot", async (_req: Request, res: Response) => {
+  try {
+    const [lists, attributes, items] = await Promise.all([
+      db.select().from(lovLists).orderBy(asc(lovLists.name)),
+      db.select().from(lovAttributes).orderBy(asc(lovAttributes.sortOrder)),
+      db.select().from(lovItems).orderBy(asc(lovItems.sortOrder), asc(lovItems.label)),
+    ]);
+    res.json({
+      lists,
+      attributes: attributes.map((attribute) => ({
+        ...attribute,
+        options: parseJson(attribute.optionsJson, []),
+      })),
+      items: items.map((item) => ({ ...item, attrs: parseJson(item.attrsJson) })),
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 lovRouter.get("/lists", async (_req: Request, res: Response) => {
   try {
     res.json(await db.select().from(lovLists).orderBy(asc(lovLists.name)));
