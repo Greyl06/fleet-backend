@@ -4,6 +4,32 @@ import { db } from "../db/connection.js";
 import { users, localCredentials } from "../db/schema.js";
 import { requirePermission } from "../middleware/auth.js";
 import { sendError } from "../http/errors.js";
+import { parseBody, requireUuid } from "../http/validation.js";
+import { mapInternalRole } from "../auth/abilities.js";
+import { z } from "zod";
+
+const knownRole = z
+  .string()
+  .trim()
+  .refine((role) => mapInternalRole(role) !== null, "is not a recognised role");
+
+const userFields = {
+  name: z.string().trim().min(1).max(200),
+  email: z.string().trim().toLowerCase().email().max(320),
+  role: knownRole,
+  department: z.string().trim().min(1).max(200),
+  status: z.enum(["active", "inactive", "suspended"]),
+};
+
+const createUserSchema = z.object({
+  name: userFields.name,
+  email: userFields.email,
+  role: userFields.role.default("driver"),
+  department: userFields.department.default("Fleet Operations"),
+  status: userFields.status.default("active"),
+});
+
+const updateUserSchema = z.object(userFields).partial();
 
 export const userRouter = Router();
 
@@ -41,20 +67,16 @@ userRouter.get("/", async (_req: Request, res: Response) => {
 // POST /api/users - Create new user
 userRouter.post("/", async (req: Request, res: Response) => {
   try {
-    const { name, email, role, department, status } = req.body;
-    if (!name || !email) {
-      res.status(400).json({ error: "name and email are required" });
-      return;
-    }
+    const { name, email, role, department, status } = parseBody(createUserSchema, req.body);
 
     const [created] = await db
       .insert(users)
       .values({
         name,
         email,
-        role: role || "driver",
-        department: department || "Fleet Operations",
-        status: status || "active",
+        role,
+        department,
+        status,
         lastActive: new Date(),
       })
       .returning();
@@ -68,7 +90,7 @@ userRouter.post("/", async (req: Request, res: Response) => {
 // PUT /api/users/:id - Update user
 userRouter.put("/:id", async (req: Request, res: Response) => {
   try {
-    const { name, email, role, department, status } = req.body;
+    const { name, email, role, department, status } = parseBody(updateUserSchema, req.body);
     const [updated] = await db
       .update(users)
       .set({
@@ -79,7 +101,7 @@ userRouter.put("/:id", async (req: Request, res: Response) => {
         status,
         updatedAt: new Date(),
       })
-      .where(eq(users.id, String(req.params.id)))
+      .where(eq(users.id, requireUuid(req.params.id, "User id")))
       .returning();
 
     if (!updated) {

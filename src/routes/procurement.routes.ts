@@ -8,10 +8,23 @@ import { rateLimitProcurementWrite } from "../middleware/arcjet.js";
 import { currentUser, requirePermission } from "../middleware/auth.js";
 import { purchaseRequisitionScope } from "../auth/scope.js";
 import { NotFoundError, sendError } from "../http/errors.js";
-import { requireUuid } from "../http/validation.js";
+import { parseBody, requireUuid } from "../http/validation.js";
+import { z } from "zod";
 import { parseOffsetPage, setPaginationHeaders } from "./pagination.js";
 
 export const procurementRouter = Router();
+
+const createPrSchema = z.object({
+  department: z.string().trim().min(1).max(200),
+  purpose: z.string().trim().min(1).max(2000),
+  // Whole pesos, matching the integer column; capped well below int4 overflow.
+  amount: z.number().int().min(0).max(1_000_000_000).default(0),
+});
+
+const fulfillmentSchema = z.object({
+  status: z.enum(["in_maintenance", "work_completed", "vehicle_operational"]),
+  notes: z.string().trim().max(2000).optional(),
+});
 
 // Create PR
 procurementRouter.post(
@@ -20,11 +33,7 @@ procurementRouter.post(
   requirePermission("create", "PurchaseRequisition"),
   async (req: Request, res: Response) => {
     try {
-      const { department, purpose, amount } = req.body;
-      if (!department || !purpose) {
-        res.status(400).json({ error: "department and purpose are required" });
-        return;
-      }
+      const { department, purpose, amount } = parseBody(createPrSchema, req.body);
 
       const pr = await ProcurementService.createPr({
         department,
@@ -125,18 +134,7 @@ procurementRouter.patch(
   requirePermission("update", "RepairWorkOrder"),
   async (req: Request, res: Response) => {
     try {
-      const { status, notes } = req.body;
-      if (
-        !["in_maintenance", "work_completed", "vehicle_operational"].includes(
-          status,
-        )
-      ) {
-        res.status(400).json({
-          error:
-            "Invalid status. Must be one of: 'in_maintenance', 'work_completed', 'vehicle_operational'",
-        });
-        return;
-      }
+      const { status, notes } = parseBody(fulfillmentSchema, req.body);
 
       const updated = await ProcurementService.updateFulfillmentStatus(
         requireUuid(req.params.id, "Work order id"),

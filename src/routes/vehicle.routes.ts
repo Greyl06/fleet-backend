@@ -2,6 +2,27 @@ import { Router, Request, Response } from "express";
 import { VehicleService } from "../services/vehicle.service.js";
 import { requirePermission } from "../middleware/auth.js";
 import { sendError } from "../http/errors.js";
+import { parseBody, requireUuid } from "../http/validation.js";
+import { z } from "zod";
+
+const km = z.number().int().min(0).max(10_000_000);
+
+const createVehicleSchema = z.object({
+  plateNumber: z.string().trim().min(1).max(50),
+  model: z.string().trim().max(200).optional(),
+  // Vehicle types come from the VEHICLE_TYPES reference list, so any code is allowed.
+  vehicleType: z.string().trim().min(1).max(100).optional(),
+  assignedDriver: z.string().trim().max(200).optional(),
+  currentKm: km.optional(),
+  lastPmsKm: km.optional(),
+  pmsIntervalKm: z.number().int().min(100).max(1_000_000).optional(),
+});
+
+const mileageSchema = z.object({ endingKm: km });
+
+type VehicleTypeCode = NonNullable<
+  Parameters<typeof VehicleService.createVehicle>[0]["vehicleType"]
+>;
 
 export const vehicleRouter = Router();
 
@@ -53,16 +74,12 @@ vehicleRouter.post(
         currentKm,
         lastPmsKm,
         pmsIntervalKm,
-      } = req.body;
-      if (!plateNumber) {
-        res.status(400).json({ error: "plateNumber is required" });
-        return;
-      }
+      } = parseBody(createVehicleSchema, req.body);
 
       const vehicle = await VehicleService.createVehicle({
         plateNumber,
         model,
-        vehicleType,
+        vehicleType: vehicleType as VehicleTypeCode | undefined,
         assignedDriver,
         currentKm,
         lastPmsKm,
@@ -82,14 +99,10 @@ vehicleRouter.post(
   requirePermission("update", "Vehicle"),
   async (req: Request, res: Response) => {
     try {
-      const { endingKm } = req.body;
-      if (typeof endingKm !== "number") {
-        res.status(400).json({ error: "endingKm (number) is required" });
-        return;
-      }
+      const { endingKm } = parseBody(mileageSchema, req.body);
 
       const updated = await VehicleService.updateMileage(
-        String(req.params.id),
+        requireUuid(req.params.id, "Vehicle id"),
         endingKm,
       );
       res.json(updated);
