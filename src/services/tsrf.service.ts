@@ -39,7 +39,6 @@ export interface CreateTsrfInput {
   assignedDriver?: string;
   departureDate: string | Date;
   callTime: string;
-  submissionDate?: Date;
 }
 
 export class TsrfService {
@@ -95,8 +94,8 @@ export class TsrfService {
       );
     }
 
-    const submissionDate = input.submissionDate ?? now;
-    const cutoffEval = evaluateTsrfSubmissionTime(submissionDate);
+    // The server's clock decides lateness; a client-supplied time is never trusted.
+    const cutoffEval = evaluateTsrfSubmissionTime(now);
 
     const requestNumber = await nextDocumentNumber("TSRF");
 

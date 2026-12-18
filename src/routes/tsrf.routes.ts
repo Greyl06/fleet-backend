@@ -26,7 +26,6 @@ tsrfRouter.post(
         assignedDriver,
         departureDate,
         callTime,
-        submissionDate,
       } = req.body;
 
       if (
@@ -57,7 +56,6 @@ tsrfRouter.post(
         assignedDriver,
         departureDate,
         callTime,
-        submissionDate: submissionDate ? new Date(submissionDate) : undefined,
       });
 
       res.status(201).json(created);

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import request from "supertest";
 import { app } from "../src/app.js";
 import { ensureDatabaseAndTables } from "../src/db/migrate.js";
@@ -2908,8 +2908,9 @@ describe("Fleet Backend API Integration Tests", () => {
       const restoreDepartmentApprover =
         await temporarilyAssignDepartmentApprover("IT");
       try {
-        // 16:30 submission simulation
-        const lateTime = new Date("2026-09-23T16:30:00");
+        // 16:30 Manila: the server clock decides, so simulate it.
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-09-23T16:30:00+08:00"));
         const res = await request(app)
           .post("/api/tsrf")
           .send({
@@ -2949,7 +2950,8 @@ describe("Fleet Backend API Integration Tests", () => {
             vehicleType: "commuter_van",
             departureDate: "2026-09-24T08:00:00",
             callTime: "07:30 AM",
-            submissionDate: lateTime.toISOString(),
+            // Ignored by the server: clients cannot choose their submission time.
+            submissionDate: "2026-09-23T09:00:00+08:00",
           });
 
         expect(res.status).toBe(201);
@@ -2958,6 +2960,7 @@ describe("Fleet Backend API Integration Tests", () => {
           "after the daily cut-off time (16:00)",
         );
       } finally {
+        vi.useRealTimers();
         await restoreDepartmentApprover();
       }
     });
@@ -2966,7 +2969,8 @@ describe("Fleet Backend API Integration Tests", () => {
       const restoreDepartmentApprover =
         await temporarilyAssignDepartmentApprover("LOG");
       try {
-        const earlyTime = new Date("2026-09-23T14:15:00");
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-09-23T14:15:00+08:00"));
         const res = await request(app).post("/api/tsrf").send({
           department: "LOG",
           projectName: "Regional Hub Delivery",
@@ -2974,13 +2978,13 @@ describe("Fleet Backend API Integration Tests", () => {
           destination: "North Hub",
           departureDate: "2026-09-25T09:00:00",
           callTime: "08:30 AM",
-          submissionDate: earlyTime.toISOString(),
         });
 
         expect(res.status).toBe(201);
         expect(res.body.isFlaggedAfterCutoff).toBe(false);
         expect(res.body.cutoffReason).toBeNull();
       } finally {
+        vi.useRealTimers();
         await restoreDepartmentApprover();
       }
     });
