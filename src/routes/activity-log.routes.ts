@@ -111,68 +111,73 @@ activityLogRouter.post(
   },
 );
 
-activityLogRouter.delete(
-  "/",
-  requirePermission("manage", "all"),
-  async (req: Request, res: Response) => {
-    try {
-      const { ids } = req.body ?? {};
-      if (!Array.isArray(ids) || ids.length === 0) {
-        res.status(400).json({ error: "ids array is required." });
-        return;
-      }
-      const validIds = ids.filter(
-        (id): id is string => typeof id === "string" && id.trim().length > 0,
-      );
-      if (validIds.length === 0) {
-        res.status(400).json({ error: "No valid ids provided." });
-        return;
-      }
-      const deleted = await db
-        .delete(activityLogs)
-        .where(inArray(activityLogs.id, validIds))
-        .returning({ id: activityLogs.id });
-      res.json({
-        message: `${deleted.length} activity log(s) deleted successfully.`,
-        deletedCount: deleted.length,
-        deletedIds: deleted.map((d) => d.id),
+/**
+ * Deletes activity log entries and records the deletion itself, in one
+ * transaction, so removing audit history always leaves a trace of who removed
+ * what. Returns the ids that existed and were deleted.
+ */
+async function deleteActivityLogsWithTrail(req: Request, ids: string[]) {
+  const actor = req.user!;
+  return db.transaction(async (tx) => {
+    const deleted = await tx
+      .delete(activityLogs)
+      .where(inArray(activityLogs.id, ids))
+      .returning({ id: activityLogs.id });
+    if (deleted.length > 0) {
+      await tx.insert(activityLogs).values({
+        userName: actor.name,
+        userRole: actor.role,
+        action: "Deleted",
+        module: "Activity Log",
+        description: `${actor.name} deleted ${deleted.length} activity log entr${deleted.length === 1 ? "y" : "ies"}.`,
+        severity: "warning",
+        metadataJson: JSON.stringify({
+          actorId: actor.id,
+          deletedIds: deleted.map((row) => row.id),
+        }),
       });
-    } catch (err: unknown) {
-      sendError(res, err);
     }
-  },
-);
+    return deleted.map((row) => row.id);
+  });
+}
+
+function validIdsFrom(req: Request, res: Response): string[] | null {
+  const { ids } = req.body ?? {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    res.status(400).json({ error: "ids array is required." });
+    return null;
+  }
+  const validIds = ids.filter(
+    (id): id is string => typeof id === "string" && id.trim().length > 0,
+  );
+  if (validIds.length === 0) {
+    res.status(400).json({ error: "No valid ids provided." });
+    return null;
+  }
+  return validIds;
+}
+
+async function handleBulkDelete(req: Request, res: Response) {
+  try {
+    const validIds = validIdsFrom(req, res);
+    if (!validIds) return;
+    const deletedIds = await deleteActivityLogsWithTrail(req, validIds);
+    res.json({
+      message: `${deletedIds.length} activity log(s) deleted successfully.`,
+      deletedCount: deletedIds.length,
+      deletedIds,
+    });
+  } catch (err: unknown) {
+    sendError(res, err);
+  }
+}
+
+activityLogRouter.delete("/", requirePermission("manage", "all"), handleBulkDelete);
 
 activityLogRouter.post(
   "/bulk-delete",
   requirePermission("manage", "all"),
-  async (req: Request, res: Response) => {
-    try {
-      const { ids } = req.body ?? {};
-      if (!Array.isArray(ids) || ids.length === 0) {
-        res.status(400).json({ error: "ids array is required." });
-        return;
-      }
-      const validIds = ids.filter(
-        (id): id is string => typeof id === "string" && id.trim().length > 0,
-      );
-      if (validIds.length === 0) {
-        res.status(400).json({ error: "No valid ids provided." });
-        return;
-      }
-      const deleted = await db
-        .delete(activityLogs)
-        .where(inArray(activityLogs.id, validIds))
-        .returning({ id: activityLogs.id });
-      res.json({
-        message: `${deleted.length} activity log(s) deleted successfully.`,
-        deletedCount: deleted.length,
-        deletedIds: deleted.map((d) => d.id),
-      });
-    } catch (err: unknown) {
-      sendError(res, err);
-    }
-  },
+  handleBulkDelete,
 );
 
 activityLogRouter.delete(
@@ -180,16 +185,14 @@ activityLogRouter.delete(
   requirePermission("manage", "all"),
   async (req: Request, res: Response) => {
     try {
-      const id = String(req.params.id);
-      const [deleted] = await db
-        .delete(activityLogs)
-        .where(eq(activityLogs.id, id))
-        .returning({ id: activityLogs.id });
-      if (!deleted) {
+      const [deletedId] = await deleteActivityLogsWithTrail(req, [
+        String(req.params.id),
+      ]);
+      if (!deletedId) {
         res.status(404).json({ error: "Activity log not found." });
         return;
       }
-      res.json({ message: "Activity log deleted successfully.", id: deleted.id });
+      res.json({ message: "Activity log deleted successfully.", id: deletedId });
     } catch (err: unknown) {
       sendError(res, err);
     }
