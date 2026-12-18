@@ -5,7 +5,7 @@ import { mapInternalRole } from "../auth/abilities.js";
 import { evaluateTsrfSubmissionTime } from "../domain/tsrf.js";
 import { VehicleService } from "./vehicle.service.js";
 import { logger } from "../config/logger.js";
-import { NotFoundError, ValidationError } from "../http/errors.js";
+import { ConflictError, NotFoundError, ValidationError } from "../http/errors.js";
 import { nextDocumentNumber } from "../db/document-numbers.js";
 
 export interface CreateTsrfInput {
@@ -225,6 +225,21 @@ export class TsrfService {
   ) {
     const tsrf = await this.getTsrfById(id);
     if (!tsrf) throw new NotFoundError("TSRF request not found.");
+
+    // Offline clients retry when a response is lost: repeating the same
+    // completion is a no-op, while a different reading is a conflict.
+    if (tsrf.tripStatus === "completed") {
+      if (tsrf.endingKm === input.endingKm) {
+        const [current] = await db
+          .select()
+          .from(tsrfRequests)
+          .where(eq(tsrfRequests.id, id));
+        return { tsrf: current, vehicle: null };
+      }
+      throw new ConflictError(
+        `This trip was already completed with an ending reading of ${tsrf.endingKm} KM.`,
+      );
+    }
 
     const vehicleId = input.assignedVehicleId || tsrf.assignedVehicleId;
     let updatedVehicle = null;
