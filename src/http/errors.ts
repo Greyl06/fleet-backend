@@ -1,4 +1,4 @@
-import type { Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { logger } from "../config/logger.js";
 
 /**
@@ -124,4 +124,65 @@ export function sendError(res: Response, err: unknown): void {
   }
   if (res.headersSent) return;
   res.status(publicError.status).json(publicError.body);
+}
+
+const STATUS_CODES: Record<number, string> = {
+  400: "BadRequest",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "NotFound",
+  409: "Conflict",
+  413: "PayloadTooLarge",
+  422: "UnprocessableEntity",
+  429: "TooManyRequests",
+  500: "InternalServerError",
+  503: "ServiceUnavailable",
+};
+
+export function errorCodeForStatus(status: number): string {
+  return STATUS_CODES[status] ?? (status >= 500 ? "InternalServerError" : "BadRequest");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/**
+ * One error shape for every API failure, whichever handler produced it:
+ *   { error: string, code: string, message: string, ...endpoint-specific fields }
+ * - message: the human-readable explanation; clients display this.
+ * - code: stable machine-readable value; clients branch on this.
+ * - error: kept for existing clients. Older handlers put a short title here and
+ *   the detail in message; newer ones put the detail here. It always has a value.
+ * Bodies that already carry these keys keep their values.
+ */
+export function normalizeErrorBody(status: number, body: unknown): unknown {
+  if (status < 400 || !isPlainObject(body)) return body;
+  const text = (value: unknown) => (typeof value === "string" && value.trim() ? value : undefined);
+  const message =
+    text(body.message) ??
+    text(body.error) ??
+    (status >= 500 ? "An unexpected error occurred." : "The request could not be processed.");
+  return {
+    ...body,
+    error: text(body.error) ?? message,
+    code: text(body.code) ?? errorCodeForStatus(status),
+    message,
+  };
+}
+
+/** Express middleware applying normalizeErrorBody to every JSON response sent after it. */
+export function normalizeErrorResponses(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  const json = res.json.bind(res);
+  res.json = ((body?: unknown) => json(normalizeErrorBody(res.statusCode, body))) as Response["json"];
+  next();
 }

@@ -26,7 +26,7 @@ import { activityAuditMiddleware } from "./middleware/activity-audit.js";
 import { config } from "./config/env.js";
 import { logger } from "./config/logger.js";
 import { checkDatabaseReadiness } from "./db/connection.js";
-import { sendError } from "./http/errors.js";
+import { sendError, normalizeErrorResponses } from "./http/errors.js";
 import {
   metricsHandler,
   requestMetrics,
@@ -87,6 +87,8 @@ app.get("/ready", ready);
 app.get("/metrics", requireMetricsToken, metricsHandler);
 
 app.use(requestMetrics);
+// Health probes above keep their own bodies; every API error below shares one shape.
+app.use(normalizeErrorResponses);
 app.use(rateLimitApiTraffic);
 app.use(rateLimitApiWrite);
 app.use(express.json({ limit: config.jsonBodyLimit }));

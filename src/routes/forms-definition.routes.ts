@@ -19,6 +19,7 @@ import {
   roles,
 } from "../db/schema.js";
 import { requirePermission } from "../middleware/auth.js";
+import { sendError } from "../http/errors.js";
 import {
   DEFAULT_STATUS_CATEGORIES,
   validateFormSchema,
@@ -83,7 +84,7 @@ formsDefinitionRouter.get(
 
       res.json(results);
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -126,7 +127,7 @@ formsDefinitionRouter.get("/published/:key", async (req: Request, res: Response)
       }),
     });
   } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
+    sendError(res, error);
   }
 });
 
@@ -159,7 +160,7 @@ formsDefinitionRouter.get(
         }),
       });
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -234,7 +235,7 @@ formsDefinitionRouter.post(
           },
         });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -331,9 +332,7 @@ formsDefinitionRouter.post(
         workflow,
       });
     } catch (error) {
-      const message =
-        (error as any)?.cause?.message || (error as Error).message;
-      res.status(400).json({ error: message });
+      sendError(res, error);
     }
   },
 );
@@ -433,7 +432,7 @@ formsDefinitionRouter.put(
         workflow: nextWorkflow,
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -506,7 +505,7 @@ formsDefinitionRouter.patch(
         versionName: resolvedVersionName,
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -564,7 +563,7 @@ formsDefinitionRouter.patch(
 
       res.json(updated);
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -619,7 +618,7 @@ formsDefinitionRouter.delete(
         formDefinitionId: targetVersion.formDefinitionId,
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -701,7 +700,7 @@ formsDefinitionRouter.delete(
         deletedId: definition.id,
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -986,7 +985,7 @@ formsDefinitionRouter.post(
         retiredKeys: retiredKeysList,
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
@@ -1082,7 +1081,7 @@ formsDefinitionRouter.post(
         workflow: parseJson(activated.workflowJson),
       });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      sendError(res, error);
     }
   },
 );
