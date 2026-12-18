@@ -41,6 +41,8 @@ export function createSubmissionAccessSchemas(z: typeof Zod) {
         .default("all"),
       sla: z.enum(["all", "on_time", "late"]).default("all"),
       search: z.string().trim().max(200).default(""),
+      /** "me": only submissions waiting on the signed-in user's action. */
+      assigned: z.enum(["all", "me"]).default("all"),
     })
     .strict();
   const versionStatus = z.enum(["draft", "published", "archived"]);
@@ -81,6 +83,7 @@ export function createSubmissionAccessSchemas(z: typeof Zod) {
     approved: z.number().int(),
     dispatched: z.number().int(),
     late: z.number().int(),
+    awaitingMe: z.number().int().optional(),
   });
   const registerResponse = z.object({
     rows: z.array(row),

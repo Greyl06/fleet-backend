@@ -480,6 +480,17 @@ describe("Fleet Backend API Integration Tests", () => {
         .get(path)
         .set({ "x-user-role": "approver", "x-user-id": "another-approver" });
       expect(unassigned.body.availableTransitions).toEqual([]);
+      const registerPath = `/api/forms/${key}/submissions?assigned=me`;
+      const mineForHead = await request(app).get(registerPath).set(assignedHeaders);
+      expect(mineForHead.status).toBe(200);
+      expect(mineForHead.body.rows.map((row: { id: string }) => row.id)).toEqual([
+        submission.id,
+      ]);
+      expect(mineForHead.body.summary.awaitingMe).toBe(1);
+      const mineForOther = await request(app)
+        .get(registerPath)
+        .set({ "x-user-role": "approver", "x-user-id": "another-approver" });
+      expect(mineForOther.body.rows).toEqual([]);
       const forbidden = await request(app)
         .post(`${path}/transition`)
         .set({ "x-user-role": "approver", "x-user-id": "another-approver" })
@@ -506,6 +517,16 @@ describe("Fleet Backend API Integration Tests", () => {
       expect(returned.body.stage).toBe("returned");
       const finalDetail = await request(app).get(path).set(assignedHeaders);
       expect(finalDetail.body.availableTransitions).toEqual([]);
+      const returnedForHead = await request(app)
+        .get(`/api/forms/${key}/submissions?assigned=me`)
+        .set(assignedHeaders);
+      expect(returnedForHead.body.rows).toEqual([]);
+      const returnedForOwner = await request(app)
+        .get(`/api/forms/${key}/submissions?assigned=me`)
+        .set({ "x-user-role": "department_requester", "x-user-id": "action-owner" });
+      expect(returnedForOwner.body.rows.map((row: { id: string }) => row.id)).toEqual([
+        submission.id,
+      ]);
       const events = await request(app)
         .get(`${path}/events`)
         .set(assignedHeaders);

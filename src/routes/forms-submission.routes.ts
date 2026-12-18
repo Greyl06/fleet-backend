@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/connection.js";
 import {
@@ -173,6 +173,77 @@ formsSubmissionRouter.get(
   },
 );
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * SQL matching submissions that wait on this user's action, using the same
+ * rules the transition endpoint enforces: a returned request waits on its
+ * creator; otherwise a stage waits on users whose role may leave it, narrowed
+ * to the department head or named user when the stage is scoped that way.
+ */
+function awaitingUserCondition(
+  versions: Array<{ id: string; workflowJson: string }>,
+  user: { id: string; role: string; systemRole?: string },
+): SQL {
+  const versionConditions = versions.flatMap((version) => {
+    const { stages, transitions } = workflowParts(parseJson(version.workflowJson));
+    const stageIds = new Set(
+      [
+        ...stages.map((stage) => stage.id),
+        ...transitions.map((transition) => transition.from),
+      ].filter((id): id is string => typeof id === "string"),
+    );
+    const stageConditions = [...stageIds].flatMap((stageId) => {
+      const canLeave = transitions.some(
+        (transition) =>
+          transition.from === stageId &&
+          userMatchesRoles(user, transitionRoles(transition)),
+      );
+      if (!canLeave) return [];
+      const stage = stages.find((candidate) => candidate.id === stageId);
+      const scope =
+        typeof stage?.approverScope === "string"
+          ? stage.approverScope
+          : stageId === "submitted"
+            ? "department_head"
+            : "any_in_role";
+      if (scope === "specific_user") {
+        return stage?.assignedUserId === user.id
+          ? [eq(formSubmissions.stage, stageId)]
+          : [];
+      }
+      if (scope === "department_head" && user.role === "approver") {
+        // The head column is a uuid; an id that is not one can never be the head.
+        if (!UUID_PATTERN.test(user.id)) return [];
+        return [
+          and(
+            eq(formSubmissions.stage, stageId),
+            eq(formSubmissions.departmentHeadUserId, user.id),
+          )!,
+        ];
+      }
+      return [eq(formSubmissions.stage, stageId)];
+    });
+    return stageConditions.length
+      ? [and(eq(formSubmissions.formVersionId, version.id), or(...stageConditions))!]
+      : [];
+  });
+  return or(
+    and(
+      eq(formSubmissions.status, "returned"),
+      eq(formSubmissions.createdById, user.id),
+    ),
+    versionConditions.length
+      ? and(
+          ne(formSubmissions.status, "returned"),
+          notInArray(formSubmissions.status, ["completed", "rejected", "cancelled"]),
+          or(...versionConditions),
+        )
+      : undefined,
+  )!;
+}
+
 formsSubmissionRouter.get(
   "/:key/submissions",
   requirePermission("read", "TSRFRequest"),
@@ -226,11 +297,24 @@ formsSubmissionRouter.get(
           ? eq(formSubmissions.isLate, false)
           : undefined,
       filters.search
-        ? sql`position(lower(${filters.search}) in lower(${formSubmissions.submissionNumber})) > 0`
+        ? or(
+            sql`position(lower(${filters.search}) in lower(${formSubmissions.submissionNumber})) > 0`,
+            sql`position(lower(${filters.search}) in lower(${formSubmissions.createdByName})) > 0`,
+            sql`position(lower(${filters.search}) in lower(coalesce((${formSubmissions.dataJson})::jsonb ->> 'department', ''))) > 0`,
+          )
         : undefined,
     );
-    const where = and(
+    const formVersionRows = await db
+      .select({ id: formVersions.id, workflowJson: formVersions.workflowJson })
+      .from(formVersions)
+      .where(eq(formVersions.formDefinitionId, definition.id));
+    const awaitingMe = awaitingUserCondition(formVersionRows, req.user!);
+    const scopedWhere = and(
       baseWhere,
+      filters.assigned === "me" ? awaitingMe : undefined,
+    );
+    const where = and(
+      scopedWhere,
       status
         ? inArray(
             formSubmissions.status,
@@ -270,7 +354,15 @@ formsSubmissionRouter.get(
             formVersions,
             eq(formSubmissions.formVersionId, formVersions.id),
           )
-          .where(baseWhere);
+          .where(scopedWhere);
+        const [{ awaitingMe: awaitingMeCount }] = await transaction
+          .select({ awaitingMe: sql<number>`count(*)::int` })
+          .from(formSubmissions)
+          .innerJoin(
+            formVersions,
+            eq(formSubmissions.formVersionId, formVersions.id),
+          )
+          .where(and(baseWhere, awaitingMe));
         const [filtered] = status || filters.status === "late"
           ? await transaction
               .select({ total: sql<number>`count(*)::int` })
@@ -290,6 +382,7 @@ formsSubmissionRouter.get(
           dispatched: counts.dispatched,
           rejected: counts.rejected,
           late: counts.late,
+          awaitingMe: awaitingMeCount,
         };
         const records = await transaction
           .select({ submission: formSubmissions, version: formVersions })
