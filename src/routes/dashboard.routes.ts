@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { desc } from "drizzle-orm";
+import { desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/connection.js";
 import {
   vehicles,
@@ -28,69 +28,57 @@ dashboardRouter.get("/stats", async (req: Request, res: Response) => {
       pmsAlerts: number;
     } | null = null;
     if (can("Vehicle")) {
-      const vehicleList = await db
+      // Counted in the database: the dashboard never loads the fleet to count it.
+      const dueCondition = sql`(${vehicles.status} = 'pms_due' or ${vehicles.currentKm} - ${vehicles.lastPmsKm} >= ${vehicles.pmsIntervalKm})`;
+      const remainingKm = sql`(${vehicles.lastPmsKm} + ${vehicles.pmsIntervalKm} - ${vehicles.currentKm})`;
+      const [row] = await db
         .select({
-          id: vehicles.id,
-          status: vehicles.status,
-          currentKm: vehicles.currentKm,
-          lastPmsKm: vehicles.lastPmsKm,
-          pmsIntervalKm: vehicles.pmsIntervalKm,
+          totalVehicles: sql<string>`count(*)`,
+          activeVehicles: sql<string>`count(*) filter (where ${vehicles.status} = 'active')`,
+          pmsDueVehicles: sql<string>`count(*) filter (where ${dueCondition})`,
+          pmsApproaching: sql<string>`count(*) filter (where ${vehicles.status} = 'active' and ${remainingKm} > 0 and ${remainingKm} <= 500)`,
         })
         .from(vehicles);
-
-      const pmsDueVehicles = vehicleList.filter(
-        (v) =>
-          v.status === "pms_due" ||
-          v.currentKm - v.lastPmsKm >= v.pmsIntervalKm,
-      ).length;
+      const pmsDueVehicles = Number(row?.pmsDueVehicles ?? 0);
       vehicleStats = {
-        activeVehicles: vehicleList.filter((v) => v.status === "active").length,
-        totalVehicles: vehicleList.length,
+        activeVehicles: Number(row?.activeVehicles ?? 0),
+        totalVehicles: Number(row?.totalVehicles ?? 0),
         pmsDueVehicles,
-        pmsApproaching: vehicleList.filter((v) => {
-          const remaining = v.lastPmsKm + v.pmsIntervalKm - v.currentKm;
-          return remaining > 0 && remaining <= 500 && v.status === "active";
-        }).length,
+        pmsApproaching: Number(row?.pmsApproaching ?? 0),
         pmsAlerts: pmsDueVehicles,
       };
     }
 
     let prStats: { pendingPrs: number; pendingPrTotalValue: number } | null = null;
     if (can("PurchaseRequisition")) {
-      const pendingPrs = (
-        await db
-          .select({
-            status: purchaseRequisitions.status,
-            amount: purchaseRequisitions.amount,
-          })
-          .from(purchaseRequisitions)
-      ).filter((pr) => pr.status === "pending");
+      const [row] = await db
+        .select({
+          pendingPrs: sql<string>`count(*)`,
+          pendingPrTotalValue: sql<string>`coalesce(sum(${purchaseRequisitions.amount}), 0)`,
+        })
+        .from(purchaseRequisitions)
+        .where(eq(purchaseRequisitions.status, "pending"));
       prStats = {
-        pendingPrs: pendingPrs.length,
-        pendingPrTotalValue: pendingPrs.reduce((sum, pr) => sum + (pr.amount || 0), 0),
+        pendingPrs: Number(row?.pendingPrs ?? 0),
+        pendingPrTotalValue: Number(row?.pendingPrTotalValue ?? 0),
       };
     }
 
     let tsrfStats: { openTsrfCount: number; dispatchedCount: number } | null = null;
     if (can("TSRFRequest")) {
-      const tsrfs = await db
-        .select({ tripStatus: tsrfRequests.tripStatus })
+      const [legacy] = await db
+        .select({
+          open: sql<string>`count(*) filter (where ${inArray(tsrfRequests.tripStatus, ["requested", "approved", "dispatched", "in_transit"])})`,
+          dispatched: sql<string>`count(*) filter (where ${inArray(tsrfRequests.tripStatus, ["dispatched", "in_transit"])})`,
+        })
         .from(tsrfRequests);
-      const submissions = await db
-        .select({ status: formSubmissions.status })
-        .from(formSubmissions);
-
-      const openLegacy = tsrfs.filter((t) =>
-        ["requested", "approved", "dispatched", "in_transit"].includes(t.tripStatus),
-      ).length;
-      const openSubmissions = submissions.filter((s) =>
-        ["draft", "in_review", "in_progress"].includes(s.status),
-      ).length;
+      const [submissions] = await db
+        .select({ open: sql<string>`count(*)` })
+        .from(formSubmissions)
+        .where(inArray(formSubmissions.status, ["draft", "in_review", "in_progress"]));
       tsrfStats = {
-        openTsrfCount: openLegacy + openSubmissions,
-        dispatchedCount: tsrfs.filter((t) =>
-          ["dispatched", "in_transit"].includes(t.tripStatus),
-        ).length,
+        openTsrfCount: Number(legacy?.open ?? 0) + Number(submissions?.open ?? 0),
+        dispatchedCount: Number(legacy?.dispatched ?? 0),
       };
     }
 
